@@ -1,0 +1,241 @@
+<?php
+namespace App\Http\Controllers\Api;
+use App\Http\Controllers\Controller;
+use App\Models\Submission;
+use App\Models\SubmissionAction;
+use App\Models\SubmissionItem;
+use Illuminate\Http\Request;
+
+class SubmissionController extends Controller {
+    // Lifecycle: BHW creates -> submits to BHW Head -> Head reviews (return/forward to RHM) -> RHM validates (return/forward to PHN) -> PHN receives. Only received = official.
+    public function index(Request $request) {
+        $user = $request->user()->load(['role', 'barangays', 'clusters']);
+        $slug = $user->role->slug;
+            $q = Submission::with(['items', 'submitter', 'actions'])->orderByDesc('id')
+            // ?status= may be a comma-separated list, e.g. "returned,rejected",
+            // so a client can look up every submission it could still act on.
+            ->when($request->status, fn($w) => $w->whereIn('status', array_filter(array_map('trim', explode(',', (string) $request->status)))))
+            ->when($request->barangay_id, fn($w) => $w->where('barangay_id', $request->barangay_id))
+            ->when($request->calendar_year, fn($w) => $w->where('calendar_year', $request->calendar_year))
+            // ?stage= filters where the batch sits in the routing chain, which
+            // is what a reviewer cares about. Comma list, as with ?status=.
+            ->when($request->stage, fn($w) => $w->whereIn('current_stage', array_filter(array_map('trim', explode(',', (string) $request->stage)))));
+        // Filter by what the submission actually carries, not just its declared
+        // type: a household batch that includes members is stored as 'mixed',
+        // so matching submission_type alone would hide most household work.
+        if (in_array($request->submission_type, ['household', 'member', 'deworming', 'vitamin_a', 'family_planning'], true)) {
+            $rt = $request->submission_type;
+            $q->where(fn($w) => $w->where('submission_type', $rt)
+                ->orWhereHas('items', fn($i) => $i->where('record_type', $rt)));
+        }
+        // Superseded batches were replaced by a later submission covering the
+        // same records. Hidden for everyone but admin, who keeps visibility
+        // for auditing.
+        if ($slug !== 'admin') $q->whereNull('superseded_at');
+
+        // §9 routing is strictly BHW -> BHW Head -> RHM -> PHN. A submission is
+        // only listed at the desks it has actually reached, so an RHM or PHN
+        // never sees a batch the BHW Head has not reviewed yet.
+        // $stages = null means "no stage restriction" (BHW owner, BHW Head, admin).
+        $stages = match ($slug) {
+            'rhm', 'rhm-head' => ['RHM', 'PHN', 'Completed'],
+            // The PHN's queue is work awaiting receipt. Once received, the
+            // records become official and live in /records instead, so the
+            // submission itself leaves this list.
+            'phn' => ['PHN'],
+            default => null,
+        };
+        if ($stages !== null) $q->whereIn('current_stage', $stages);
+
+        if (in_array($slug, ['bhw-head', 'rhm', 'rhm-head', 'phn'], true)) {
+            // A draft is the BHW's private working state, and a rejection is
+            // terminal — the batch went back to the BHW, so it clears every
+            // reviewing desk. Admin keeps visibility of both for auditing.
+            $q->whereNotIn('status', ['draft', 'rejected']);
+        }
+        if ($slug === 'bhw-head') {
+            // Forwarding hands a batch on; it does not remove it from the BHW
+            // Head's page. They keep sight of everything they manage until the
+            // PHN makes it official.
+            $q->where('status', '!=', 'received');
+        }
+        // §13: BHWs see own submissions; heads see own barangays; RHMs see own cluster.
+        // PHNs and admins see all barangays.
+        if ($slug === 'bhw') {
+            $q->where('submitted_by', $user->id);
+        } elseif ($slug === 'bhw-head') {
+            $ids = \App\Services\ScopeService::userBarangayIds($user);
+            if (!empty($ids)) $q->whereIn('barangay_id', $ids);
+        } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
+            $ids = \App\Services\ScopeService::userClusterIds($user);
+            if (!empty($ids)) $q->whereIn('cluster_id', $ids);
+        }
+        $paged = $q->paginate($request->integer('per_page', 15));
+        $this->attachSummaries($paged->getCollection());
+        return response()->json($paged);
+    }
+
+    // A queue row has to answer "which family, which household, how many
+    // people" without the reviewer opening every batch. Items only store
+    // (record_type, record_id), so the names are resolved here — batched across
+    // the page rather than per row.
+    private function attachSummaries($submissions): void {
+        if ($submissions->isEmpty()) return;
+        $hhIds = $submissions
+            ->flatMap(fn($s) => $s->items->where('record_type', 'household')->pluck('record_id'))
+            ->unique()->filter()->values();
+        $households = $hhIds->isEmpty()
+            ? collect()
+            : \App\Models\Household::with('family.barangay')->whereIn('id', $hhIds->all())->get()->keyBy('id');
+
+        foreach ($submissions as $s) {
+            $rows = $households->whereIn('id', $s->items->where('record_type', 'household')->pluck('record_id')->all());
+            $s->setAttribute('summary', [
+                // Household batches carry every member, so the member items are
+                // the household's headcount. Service-only batches fall back to
+                // the distinct members they were given to.
+                'members' => $s->items->where('record_type', 'member')->count(),
+                'household_count' => $rows->count(),
+                'household_numbers' => $rows->pluck('household_no')->filter()->unique()->values(),
+                'family_names' => $rows->pluck('family.family_name')->filter()->unique()->values(),
+                'barangay_names' => $rows->pluck('family.barangay.name')->filter()->unique()->values(),
+            ]);
+        }
+    }
+    public function store(Request $request) {
+        $data = $request->validate([
+            'barangay_id' => 'required|exists:barangays,id',
+            'calendar_year' => 'required|integer',
+            'submission_type' => 'nullable|string',
+            'items' => 'required|array|min:1',
+            'items.*.record_type' => 'required|in:family,household,member,deworming,vitamin_a,family_planning',
+            'items.*.record_id' => 'required|integer',
+        ]);
+        $barangay = \App\Models\Barangay::find($data['barangay_id']);
+        // Service records may only be submitted once their household's
+        // collected data is synced and officially received by the PHN.
+        $svcModels = ['deworming' => \App\Models\DewormingRecord::class, 'vitamin_a' => \App\Models\VitaminARecord::class, 'family_planning' => \App\Models\FamilyPlanningRecord::class];
+        $svcItems = array_values(array_filter($data['items'], fn($it) => isset($svcModels[$it['record_type']])));
+        if (!empty($svcItems)) {
+            $officialHh = \App\Services\OfficialScope::householdIds((int) $data['calendar_year']);
+            foreach ($svcItems as $it) {
+                $rec = $svcModels[$it['record_type']]::with('member.household')->find($it['record_id']);
+                if (!$rec || !$rec->member || !$rec->member->household || !in_array($rec->member->household->id, $officialHh, true)) {
+                    return response()->json(['message' => "Record {$it['record_type']} #{$it['record_id']} cannot be submitted: its household data is not officially received yet."], 422);
+                }
+            }
+        }
+        $sub = Submission::create([
+            'submitted_by' => $request->user()->id, 'barangay_id' => $data['barangay_id'],
+            'cluster_id' => $barangay->cluster_id, 'calendar_year' => $data['calendar_year'],
+            'submission_type' => $data['submission_type'] ?? 'household',
+            'status' => 'draft', 'current_stage' => 'BHW Head',
+        ]);
+        foreach ($data['items'] as $it) SubmissionItem::create(['submission_id' => $sub->id, 'record_type' => $it['record_type'], 'record_id' => $it['record_id']]);
+        SubmissionAction::create(['submission_id' => $sub->id, 'user_id' => $request->user()->id, 'action' => 'create', 'from_status' => null, 'to_status' => 'draft']);
+        $this->supersedeOlder($sub, $request->user()->id);
+        return response()->json(['data' => $sub->load('items')], 201);
+    }
+
+    // Building a batch again after a rejection used to leave the old row alive,
+    // so the same household showed up twice in the BHW's queue — once
+    // rejected, once submitted. Any open (returned/rejected) submission from
+    // the same BHW that covered any of these records is marked superseded and
+    // drops out of every queue. Marked, not deleted, so the audit trail stays.
+    private function supersedeOlder(Submission $new, int $userId): int {
+        $keys = $new->items->map(fn($i) => $i->record_type . ':' . $i->record_id)->flip();
+        $stale = Submission::where('submitted_by', $userId)
+            ->whereIn('status', ['returned', 'rejected'])
+            ->whereNull('superseded_at')
+            ->where('id', '<', $new->id)
+            ->with('items')->get()
+            ->filter(fn($s) => $s->items->contains(fn($i) => $keys->has($i->record_type . ':' . $i->record_id)));
+        foreach ($stale as $s) {
+            $s->update(['superseded_at' => now(), 'superseded_by_id' => $new->id]);
+        }
+        return $stale->count();
+    }
+    public function show(Submission $submission) {
+        $submission->load(['items', 'actions.user', 'submitter']);
+        // Reviewers need the actual record values, not just "type #id", so the
+        // stored pairs are expanded into the same shape the All Records feed uses.
+        return response()->json(['data' => [
+            'id' => $submission->id,
+            'submission_type' => $submission->submission_type,
+            'status' => $submission->status,
+            'current_stage' => $submission->current_stage,
+            'calendar_year' => $submission->calendar_year,
+            'barangay_id' => $submission->barangay_id,
+            'cluster_id' => $submission->cluster_id,
+            'submitted_at' => $submission->submitted_at,
+            'approved_at' => $submission->approved_at,
+            'received_at' => $submission->received_at,
+            'created_at' => $submission->created_at,
+            'submitter' => $submission->submitter,
+            'items' => $submission->items,
+            'records' => \App\Services\RecordPresenter::hydrateItems($submission->items),
+            'actions' => $submission->actions,
+        ]]);
+    }
+    public function transition(Request $request, Submission $submission) {
+        $data = $request->validate(['action' => 'required|in:submit,return,approve,forward,receive,reject', 'remarks' => 'nullable|string']);
+        $user = $request->user()->load('role');
+        $from = $submission->status;
+        $to = $from;
+        $stage = $submission->current_stage;
+        $role = $user->role->slug;
+
+        // §9: each role may only act on batches that reached its own desk.
+        // A BHW Head is the first reviewer (acts on 'submitted'), so RHM and
+        // PHN are restricted to batches already forwarded to them — this is
+        // what stops a PHN receiving work no supervisor ever validated.
+        $atRhm = in_array($from, ['forwarded'], true)
+            && in_array($stage, ['RHM'], true);
+        $allowed = match ($data['action']) {
+            // 'returned' and 'rejected' are both re-enterable: the BHW corrects
+            // the records and resubmits (§3) rather than the batch dead-ending.
+            'submit' => in_array($from, ['draft', 'returned', 'rejected'], true) && in_array($role, ['bhw', 'bhw-head', 'admin'], true),
+            // BHW Head may forward straight from 'submitted' — that IS their review.
+            // There is deliberately no 'approve' step: it only parked a batch at
+            // the same 'BHW Head' stage that 'forward' leaves from, so it added a
+            // status without adding a decision.
+            'forward' => ($from === 'submitted' && in_array($role, ['bhw-head', 'admin'], true))
+                || ($from === 'approved' && in_array($role, ['bhw-head', 'admin'], true))
+                || ($atRhm && in_array($role, ['rhm', 'rhm-head', 'admin'], true)),
+            // Return is a correction: the batch goes back to the BHW, who fixes
+            // it and resubmits. BHW Head is the first gate; an RHM validating a
+            // batch the BHW Head already passed may bounce it too.
+            'return' => ($from === 'submitted' && in_array($role, ['bhw-head', 'admin'], true))
+                || ($atRhm && in_array($role, ['rhm', 'rhm-head', 'admin'], true)),
+            // PHN receives only what reached the PHN stage.
+            'receive' => $from === 'forwarded' && in_array($stage, ['PHN'], true)
+                && in_array($role, ['phn', 'admin'], true),
+            // Reject is no longer offered at any desk. It stays reachable here
+            // only so an older 'rejected' row keeps a coherent status.
+            'reject' => $from === 'submitted' && in_array($role, ['bhw-head', 'admin'], true),
+            default => false,
+        };
+        if (!$allowed) return response()->json(['message' => "Action {$data['action']} not allowed for role $role from status $from at stage $stage"], 403);
+
+        $to = match ($data['action']) {
+            'submit' => 'submitted', 'return' => 'returned', 'approve' => 'approved',
+            'forward' => 'forwarded', 'receive' => 'received', 'reject' => 'rejected',
+        };
+        $stage = match ($data['action']) {
+            'submit', 'approve' => 'BHW Head',
+            'forward' => $role === 'bhw-head' ? 'RHM' : 'PHN',
+            // A rejection is its own outcome, not a completion.
+            'reject' => 'Rejected',
+            'receive' => 'Completed',
+            'return' => 'BHW Head',
+        };
+        $submission->update(['status' => $to, 'current_stage' => $stage,
+            'submitted_at' => $data['action'] === 'submit' ? now() : $submission->submitted_at,
+            'approved_at' => $data['action'] === 'approve' ? now() : $submission->approved_at,
+            'received_at' => $data['action'] === 'receive' ? now() : $submission->received_at,
+        ]);
+        SubmissionAction::create(['submission_id' => $submission->id, 'user_id' => $user->id, 'action' => $data['action'], 'remarks' => $data['remarks'] ?? null, 'from_status' => $from, 'to_status' => $to]);
+        \App\Services\NotificationService::broadcast($submission->fresh(), $data['action'], $user, $data['remarks'] ?? null);
+        return response()->json(['data' => $submission->fresh()->load(['items', 'actions'])]);
+    }
+}

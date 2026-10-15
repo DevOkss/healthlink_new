@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", ui-sans-system, system-ui, "Segoe UI", Roboto, sans-serif;
+
+  /* Healthlink brand — restrained teal (§18), template neutrals */
+  --color-primary: #0f766e;
+  --color-primary-emphasis: #115e59;
+  --color-secondary: #0ea5e9;
+  --color-success: #13deb9;
+  --color-warning: #f6b51e;
+  --color-error: #ef4444;
+
+  --color-lightprimary: #e6f4f2;
+  --color-lightsecondary: #e8f7ff;
+  --color-lightsuccess: #e6fffa;
+  --color-lightwarning: #fef5e5;
+  --color-lighterror: #fdecec;
+
+  --color-ld: #dfe5ef;
+  --color-bodytext: #5a6a85;
+  --color-dark: #1c2536;
+
+  --radius-sm: 4px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-tw: 12px;
+}
+
+html, body, #root { height: 100%; }
+
+body {
+  @apply bg-[#f4f7fa] text-slate-800 antialiased text-sm;
+  font-family: var(--font-sans);
+}
+
+h1, h2, h3, h4, h5, h6 { @apply text-slate-900 font-semibold; }
+input::placeholder { @apply text-slate-400; }
+button { cursor: pointer; }
+
+/* Template-style form + card helpers */
+.form-control {
+  @apply w-full h-10 rounded-lg border border-ld bg-transparent px-3 py-2 text-sm text-slate-800 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary;
+}
+.card-title { @apply text-lg font-semibold text-slate-900; }
+.card-subtitle { @apply text-sm text-bodytext; }
+
+/* Sidebar link pattern (270px shell) */
+.side-link {
+  @apply flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-600 hover:bg-lightprimary hover:text-primary;
+}
+.side-link-active {
+  @apply bg-lightprimary text-primary font-medium;
+}
+.side-heading {
+  @apply px-3 pt-5 pb-2 text-[11px] font-bold uppercase tracking-wider text-bodytext;
+}
+
+/* Subtle dot pattern for hero / auth panels */
+.dot-grid {
+  background-image: radial-gradient(rgba(255,255,255,0.22) 1.2px, transparent 1.2px);
+  background-size: 22px 22px;
+}
+
+/* Splash screen animation */
+@keyframes splash-zoom {
+  from { transform: scale(1.06); }
+  to { transform: scale(1); }
+}
+.splash-zoom { animation: splash-zoom 1.8s ease-out both; }
+
+@keyframes splash-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+.splash-bar-fill { animation: splash-slide 1.1s ease-in-out infinite; }
