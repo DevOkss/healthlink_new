@@ -66,7 +66,7 @@ export function UsersPage() {
   const [form, setForm] = useState({ name: '', username: '', password: '', role_slug: '', barangay_id: '', purok: '', cluster_id: '' })
   const [menu, setMenu] = useState(null) // { id, pos }
   const [editTarget, setEditTarget] = useState(null)
-  const [editForm, setEditForm] = useState({ name: '', username: '' })
+  const [editForm, setEditForm] = useState({ name: '', username: '', barangay_id: '' })
   const [passTarget, setPassTarget] = useState(null)
   const [passForm, setPassForm] = useState({ password: '', password_confirmation: '' })
   const [confirmTarget, setConfirmTarget] = useState(null)
@@ -128,15 +128,40 @@ export function UsersPage() {
     onError: (e) => { toast.error(e.response?.data?.message || 'Action failed.'); setConfirmTarget(null) },
   })
 
+  // The Assigned barangay field renders for BHW Head rows only, and a save
+  // puts `barangay_id` on the wire only when the user actually picked a
+  // different barangay — a move (contract R1). Every other save sends exactly
+  // today's { name, username } payload: hidden-field rows stay byte-identical,
+  // and an unchanged assignment falls under the server's no-change rule (R4).
+  const barangayMove = () => {
+    if (editTarget?.role?.slug !== 'bhw-head') return null
+    const seededId = editTarget?.barangays?.[0]?.id ?? ''
+    const pickedId = editForm.barangay_id
+    if (!pickedId || String(pickedId) === String(seededId)) return null
+    return {
+      barangayId: Number(pickedId),
+      fromName: seededId ? editTarget?.barangays?.[0]?.name || 'the current barangay' : 'Unassigned',
+      toName: (barangays || []).find((b) => String(b.id) === String(pickedId))?.name || 'the selected barangay',
+    }
+  }
+
   const saveInfo = useMutation({
-    mutationFn: async () => (await api.put(`/users/${editTarget.id}`, { name: editForm.name, username: editForm.username })).data,
-    onSuccess: (res) => {
+    mutationFn: async (move) => {
+      const payload = { name: editForm.name, username: editForm.username }
+      if (move) payload.barangay_id = move.barangayId
+      return (await api.put(`/users/${editTarget.id}`, payload)).data
+    },
+    onSuccess: (res, move) => {
       const updated = res?.data
       if (updated) upsertListCache((rows) => rows.map((u) => (u.id === updated.id ? updated : u)))
       qc.invalidateQueries({ queryKey: ['users'] })
       setEditTarget(null)
       setMenu(null)
-      if (updated) toast.success(`Account ${updated.username} updated.`)
+      if (updated) {
+        toast.success(move
+          ? `Account ${updated.username} moved from ${move.fromName} to ${move.toName}.`
+          : `Account ${updated.username} updated.`)
+      }
     },
     onError: (e) => toast.error(e.response?.data?.message || 'Failed to save changes.'),
   })
@@ -215,7 +240,7 @@ export function UsersPage() {
                   </button>
                   <RowMenu pos={menu?.id === r.id ? menu.pos : null} onClose={() => setMenu(null)}>
                     <button
-                      onClick={() => { setEditTarget(r); setEditForm({ name: r.name, username: r.username }); setMenu(null) }}
+                      onClick={() => { setEditTarget(r); setEditForm({ name: r.name, username: r.username, barangay_id: r.barangays?.[0]?.id ?? '' }); setMenu(null) }}
                       className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-50"
                     >
                       <Pencil size={15} /> Update information
@@ -325,11 +350,23 @@ export function UsersPage() {
         open={!!editTarget}
         onClose={() => setEditTarget(null)}
         title={`Update ${editTarget?.role?.name || 'account'}`}
-        actions={<Button onClick={() => saveInfo.mutate()} disabled={saveInfo.isPending}>{saveInfo.isPending ? <><Spinner className="text-white" /> Saving…</> : 'Save changes'}</Button>}
+        actions={<Button onClick={() => saveInfo.mutate(barangayMove())} disabled={saveInfo.isPending}>{saveInfo.isPending ? <><Spinner className="text-white" /> Saving…</> : 'Save changes'}</Button>}
       >
         <div className="space-y-3">
           <Field label="Full name"><input className={inputCls} value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} /></Field>
           <Field label="Username"><input className={inputCls} value={editForm.username} onChange={(e) => setEditForm({ ...editForm, username: e.target.value })} placeholder="letters, numbers, - _" /></Field>
+          {/* BHW Head rows only (A3). Choosing a barangay is a move, never a
+              detach: an empty pivot hands the head every barangay
+              (ScopeService), so an assigned head gets no empty option, and
+              "Unassigned" appears only to represent a head with none yet. */}
+          {(editTarget?.role?.slug === 'bhw-head') && (
+            <Field label="Assigned barangay">
+              <select className={inputCls} value={editForm.barangay_id} onChange={(e) => setEditForm({ ...editForm, barangay_id: e.target.value })}>
+                {!editTarget?.barangays?.[0]?.id && <option value="">Unassigned</option>}
+                {(barangays || []).map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </Field>
+          )}
         </div>
       </Modal>
 

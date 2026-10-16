@@ -133,8 +133,24 @@ class UserController extends Controller {
         if (isset($data['username'])) $user->username = $data['username'];
         if (isset($data['is_active'])) $user->is_active = $data['is_active'];
         $user->save();
-        if (!empty($data['barangay_id'])) {
-            $user->barangays()->syncWithoutDetaching([$data['barangay_id'] => ['purok' => $data['purok'] ?? null]]);
+        // R1-R4 (contracts/users.yaml): a carried barangay_id key replaces the
+        // assignment set. Authority first, then target role, then replace-or-noop.
+        if ($request->exists('barangay_id')) {
+            // R2 (admin-only): refuse before any pivot write.
+            $actorSlug = $request->user()->loadMissing('role')->role?->slug;
+            if ($actorSlug !== 'admin') {
+                return response()->json(['message' => 'Only admins may change barangay assignments.'], 403);
+            }
+            // R3 (target-role): only bhw / bhw-head targets carry an assignment.
+            $targetSlug = $user->loadMissing('role')->role?->slug;
+            if (!in_array($targetSlug, ['bhw', 'bhw-head'], true)) {
+                return response()->json(['message' => 'Only BHW and BHW Head accounts carry a barangay assignment.', 'errors' => ['barangay_id' => ['Only BHW and BHW Head accounts carry a barangay assignment.']]], 422);
+            }
+            // R1 (replace): non-empty value swaps the whole set to one row.
+            // R4 (explicit-empty): null/empty leaves assignments unchanged.
+            if (!empty($data['barangay_id'])) {
+                $user->barangays()->sync([$data['barangay_id'] => ['purok' => $data['purok'] ?? null]]);
+            }
         }
         if (!empty($data['cluster_id'])) $user->clusters()->syncWithoutDetaching([$data['cluster_id']]);
         return response()->json(['data' => $user->load(['role','barangays','clusters'])]);
