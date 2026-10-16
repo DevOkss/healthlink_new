@@ -3,10 +3,12 @@ import { db, setLastSync, SYNC, pendingCreates } from './db'
 
 // Sync queued create/update ops when connectivity returns (§12).
 // - Creates push first (insertion order), updates follow by server id.
-// - 409 (record locked by a PHN-received submission) and 422 (validation) are
-//   TERMINAL: the same payload would fail again, so the row leaves the retry
-//   loop and waits for the worker to retry or discard it. Rows that merely
-//   hit a network error stay PENDING and are retried on the next run.
+// - 409 (record locked by a PHN-received submission), 422 (validation) and
+//   403 (policy refusal — e.g. collection_closed on a service type the BHW
+//   may no longer collect) are TERMINAL: the same payload would fail again,
+//   so the row leaves the retry loop and waits for the worker to retry or
+//   discard it. Rows that merely hit a network error stay PENDING and are
+//   retried on the next run.
 // - Successfully synced rows are DELETED from local storage; failures stay
 //   visible with their error until resolved.
 const BASE = {
@@ -130,7 +132,9 @@ export async function syncOne(id) {
     const status = e.response?.status
     const message = e.response?.data?.message || e.message
     // Terminal rejections leave the retry loop; transient errors stay pending.
-    const terminal = status === 422 ? SYNC.FAILED : status === 409 ? SYNC.CONFLICT : SYNC.PENDING
+    // 403 is terminal too: a policy refusal (collection_closed) cannot heal on
+    // retry — the same reasoning that makes 422 terminal.
+    const terminal = status === 422 || status === 403 ? SYNC.FAILED : status === 409 ? SYNC.CONFLICT : SYNC.PENDING
     await db.outbox.update(item.id, {
       synced: terminal,
       attempts: (item.attempts || 0) + 1,

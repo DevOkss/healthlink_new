@@ -1,0 +1,476 @@
+openapi: 3.1.0
+
+info:
+  title: Healthlink - Analytics Summary API
+  summary: The analytics summary endpoint with unconditional Deworming / Vitamin A gating.
+  description: |
+    Machine-readable contract for the analytics surface of the Healthlink
+    backend (`HealthlinkBackend`, Laravel 12). The single path in this file is
+    served by `App\Http\Controllers\Api\AnalyticsController::summary`.
+
+    **Scope of this contract** - exactly one operation:
+
+      | Operation                    | Controller method | Route registration |
+      |--------------------------------|-------------------|--------------------|
+      | GET    /api/analytics/summary | `summary()`       | `routes/api.php:72`|
+
+    This endpoint was never contracted before. This file is authored by
+    phase T9-contract and implemented (the D/V gate amendment) by phase
+    T9-impl of plan `plans/wra-strip-dva-phn-only-barangay-crud.md`
+    (section 10, Ruling 2). Until T9-impl lands, the live code gates the two
+    D/V dose counts only when `official` resolves true; this contract states
+    the **amended** semantics T9-impl must produce.
+
+  version: '2026-10-16-t9-contract'
+  contact:
+    name: Project Backend Agent (sole author of this file)
+    url: plans/wra-strip-dva-phn-only-barangay-crud.md
+  x-plan: plans/wra-strip-dva-phn-only-barangay-crud.md
+  x-phase: T9-contract (authored) - implemented by T9-impl
+
+servers:
+  - url: /api
+    description: |
+      Same-origin API mount point. All paths below are relative to this server,
+      i.e. `/analytics/summary` here means `/api/analytics/summary` at runtime.
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: analytics
+    description: Aggregate counts for dashboards and reports.
+
+# ===========================================================================
+# CHANGELOG
+# ===========================================================================
+x-changelog:
+  - version: '2026-10-16-t9-contract'
+    status: breaking
+    contract-file: contracts/analytics.yaml
+    reason-for-no-version-bump: >
+      No version artifact exists in this repository to increment.
+      `HealthlinkPWA/package.json` is `"version": "0.0.0"` with `"private": true`,
+      and `HealthlinkBackend/composer.json` declares `"name": "laravel/laravel"`
+      with no `version` field and is consumed from `vendor/`. Inventing a semver
+      increment where no release process exists would be cargo-culting, so the
+      Adviser's decision is to record breaking-ness here and nowhere else.
+    scope: >
+      Authors the analytics contract (this endpoint was never contracted) and
+      states the amended D/V semantics that T9-impl must produce: the two dose
+      counts are always received-gated while `?official=0` keeps its
+      pre-existing widening effect on the non-D/V fields only. Closes the
+      analytics `?official=0` opt-out (Adviser ruling: plan
+      `plans/wra-strip-dva-phn-only-barangay-crud.md`, section 10, Ruling 2).
+      Document-only file; the implementation phase is T9-impl.
+    breaking-changes:
+      - id: analytics-dv-doses-always-received-gated
+        summary: >
+          `deworming_doses` and `vitamin_a_doses` count **only**
+          PHN-received doses, unconditionally - including under `?official=0`.
+        before: >
+          `AnalyticsController::scopeDoses()` applied its D/V gate only when
+          `$officialOnly` resolved true (`AnalyticsController.php:48-51`), so
+          `GET /api/analytics/summary?official=0` returned **un-received**
+          Deworming / Vitamin A aggregate counts to every role. The route is
+          `auth:sanctum`-only with no `role:` middleware (`routes/api.php:72`
+          inside the group opened at `routes/api.php:23`). The PWA Analytics
+          page is a caller: its "Official only (PHN-received)" checkbox
+          (`HealthlinkPWA/src/features/analytics/InfoPages.jsx:14,25,73`)
+          always sends the flag as `official: officialOnly ? 1 : 0`, so
+          unchecking it reaches this surface.
+        after: >
+          The received gate applies whenever the record type is closed
+          (Deworming / Vitamin A), regardless of `$officialOnly` - e.g.
+          `$gate = $officialOnly || OfficialServiceRecords::isClosedType($rtype)`.
+          An un-received dose contributes **nothing** to either count under any
+          parameter combination: no marker, no withheld count, no annotation.
+          Received doses are unchanged, and **no status code changes**:
+          `?official=0` is still accepted with `200`.
+        impact: >
+          Breaks any caller reading un-received D/V aggregate counts out of
+          `?official=0`. That is the point of the change: the user requirement
+          is that such data is not fetched or shown from **all roles**, and the
+          gate is unconditional and role-independent. Callers that never send
+          `official=0` observe no change: the default request (no `official`
+          param), and the PWA Analytics page with its "Official only"
+          checkbox still checked (`official=1`), are byte-identical in shape
+          and counts. Unchecking the box (`official=0`) is safe after T9-impl:
+          only the non-D/V fields widen; the D/V counts stay received-gated.
+    explicitly-unchanged-by-this-entry:
+      - >
+        The widening effect of `?official=0` on the **non-D/V** fields -
+        `families`, `water`, `fp_users`, `fp_non_users` - is **unchanged**.
+        Under `official=0` the family query skips the
+        `OfficialScope::familyIds()` restriction and the FP counts skip the
+        `OfficialScope::receivedMap()` restriction, so working (draft/pending)
+        records move those fields exactly as they do today. That is
+        pre-existing family-planning / organisational semantics and stays, per
+        finding 13's precedent: the user's prohibition is D/V-only.
+      - >
+        `members` is **unchanged and insensitive to `official` either way**.
+        The live code counts it straight from
+        `Member::whereHas('household.family', ... calendar_year ...)` with no
+        official filter on either branch (`AnalyticsController.php:63`), so
+        `?official=0` neither widens nor narrows it today and must not after
+        T9-impl. It is listed here so no consumer misreads the plan's
+        "non-D/V fields" shorthand as claiming an `official` effect on it.
+      - >
+        The endpoint's status-code set - **no new code**: `200` / `401`
+        exactly as before. There is no `role:` middleware on the route, no
+        request validation, no route-model binding and no abort path, so no
+        `403`, `404` or `422` shape exists for this endpoint.
+      - >
+        Parameter parsing - `calendar_year` still defaults to the current year,
+        `official` still defaults to true, and the BHW / RHM scope clamping of
+        `barangay_id` / `cluster_id` is untouched. Only the documented contents
+        of the two D/V counts narrow.
+      - "Every endpoint and clause in the sibling contract files."
+
+# ===========================================================================
+# The D/V gating decision, stated once
+# ===========================================================================
+x-dv-gating-decision:
+  rule: >
+    `deworming_doses` and `vitamin_a_doses` are **always** received-gated.
+    Each counts only the ids in
+    `OfficialScope::receivedMap(calendar_year)[rtype]` for its own type
+    (`deworming` / `vitamin_a`), on **every** request, for **every** role,
+    whether `official` is omitted, true, or `0`. The `official` parameter has
+    **no effect whatsoever** on these two fields. This is the amended semantics
+    T9-impl must produce; the pre-T9-impl code gates them only when
+    `$officialOnly` is true.
+  non-dv-official-semantics: >
+    `?official=0` is accepted with `200` and keeps its **pre-existing widening
+    effect on the non-D/V fields only** (`families`, `water`, `fp_users`,
+    `fp_non_users`): the family query skips the `OfficialScope::familyIds()`
+    restriction and the FP counts skip the `receivedMap()` restriction, so
+    working (draft/pending) records are included exactly as today. `members`
+    is insensitive to `official` on either branch and stays that way. These
+    are pre-existing family-planning / organisational semantics, out of scope
+    per finding 13's precedent, and T9-impl must not touch them.
+  concealment: >
+    An un-received Deworming / Vitamin A dose contributes **nothing** to either
+    count: no marker, no withheld count, no annotation. Omission IS the
+    concealment for an aggregate count. `official_only` in the response still
+    echoes the resolved `official` parameter (see below); it is a request echo,
+    not a per-field gate indicator, and consumers must not read it as one for
+    the D/V fields.
+
+paths:
+  # =========================================================================
+  /analytics/summary:
+    get:
+      tags: [analytics]
+      operationId: summaryAnalytics
+      summary: Aggregate counts for one calendar year, optionally scoped.
+      description: |
+        Returns dashboard aggregates for `calendar_year` inside the caller's
+        scope: family counts, the water/sanitation breakdown, D/V dose counts,
+        family-planning user counts, and the member count.
+
+        ### Auth
+
+        `auth:sanctum`. **No role is required** - there is no `role:`
+        middleware on the route (`routes/api.php:72`, inside the group opened
+        at `routes/api.php:23`). Every role - admin, bhw-head, bhw, rhm,
+        rhm-head, phn - reaches this endpoint, which is exactly why the D/V
+        gate on it is unconditional (see `x-dv-gating-decision`).
+
+        ### Request
+
+        Five optional query parameters (see `parameters`); no path parameters,
+        no request body. There is **no request validation**, so unknown or
+        mistyped values are coerced, never rejected with `422`:
+        `calendar_year` defaults to the current year, `official` defaults to
+        true, and out-of-scope `barangay_id` / `cluster_id` values for
+        BHW / RHM roles are clamped back inside scope rather than refused
+        (`AnalyticsController.php:13-27`).
+
+        ### Response semantics (amended - T9-impl produces this)
+
+        `deworming_doses` and `vitamin_a_doses` are **always** received-gated
+        (see `x-dv-gating-decision`): `?official=0` does not widen them.
+        `?official=0` is accepted with `200` and keeps its pre-existing
+        widening effect on the non-D/V fields only (`families`, `water`,
+        `fp_users`, `fp_non_users`); `members` is insensitive to `official`
+        either way. `official_only` echoes the resolved `official` parameter
+        and is not a per-field gate indicator for the D/V fields.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CalendarYearQueryParam'
+        - $ref: '#/components/parameters/BarangayIdQueryParam'
+        - $ref: '#/components/parameters/ClusterIdQueryParam'
+        - $ref: '#/components/parameters/PurokQueryParam'
+        - $ref: '#/components/parameters/OfficialQueryParam'
+      responses:
+        '200':
+          description: '`200` - the analytics summary.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsSummary'
+              examples:
+                defaultOfficial:
+                  value:
+                    data:
+                      calendar_year: 2026
+                      official_only: true
+                      families: 41
+                      water:
+                        Level_I: 12
+                        Level_II: 20
+                        Level_III: 9
+                      deworming_doses: 17
+                      vitamin_a_doses: 22
+                      fp_users: 15
+                      fp_non_users: 6
+                      members: 183
+                unofficialWidensNonDvOnly:
+                  value:
+                    data:
+                      calendar_year: 2026
+                      official_only: false
+                      families: 48
+                      water:
+                        Level_I: 14
+                        Level_II: 23
+                        Level_III: 11
+                      deworming_doses: 17
+                      vitamin_a_doses: 22
+                      fp_users: 19
+                      fp_non_users: 8
+                      members: 183
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Sanctum personal access token
+      description: |
+        Laravel Sanctum personal access token, sent as
+        `Authorization: Bearer <token>` (`auth:sanctum`, `routes/api.php:23`).
+        Role enforcement is the `role:` middleware alias (`bootstrap/app.php`);
+        this route carries no `role:` middleware, so the token alone suffices.
+
+  parameters:
+    CalendarYearQueryParam:
+      name: calendar_year
+      in: query
+      required: false
+      description: |
+        The calendar year to aggregate. Read with
+        `$request->integer('calendar_year', (int) date('Y'))`
+        (`AnalyticsController.php:13`): omit it to aggregate the current year.
+        Not validated - any integer is accepted and drives the `calendar_year`
+        column filter on families and all three dose tables, plus the
+        `receivedMap($year)` lookup for the D/V gate.
+      schema:
+        type: integer
+        minimum: 1
+    BarangayIdQueryParam:
+      name: barangay_id
+      in: query
+      required: false
+      description: |
+        Restrict to one barangay (`AnalyticsController.php:20`). For `bhw` /
+        `bhw-head` callers the value is clamped to their own barangay scope:
+        a value outside their scope is ignored (treated as omitted), never
+        refused (`AnalyticsController.php:22-24`). Other roles pass it through
+        unclamped.
+      schema:
+        type: integer
+        minimum: 1
+    ClusterIdQueryParam:
+      name: cluster_id
+      in: query
+      required: false
+      description: |
+        Restrict to one cluster (`AnalyticsController.php:21`). For `rhm` /
+        `rhm-head` callers the value is clamped to their own cluster scope:
+        a value outside their scope is ignored (treated as omitted), never
+        refused (`AnalyticsController.php:25-27`). Other roles pass it through
+        unclamped.
+      schema:
+        type: integer
+        minimum: 1
+    PurokQueryParam:
+      name: purok
+      in: query
+      required: false
+      description: |
+        Restrict families to one purok string
+        (`AnalyticsController.php:34` and the `OfficialScope::familyIds()`
+        call at `:40`, which receives the same value). Applied as an exact
+        `where('purok', ...)` match on the family query only.
+      schema:
+        type: string
+    OfficialQueryParam:
+      name: official
+      in: query
+      required: false
+      description: |
+        Read with `$request->boolean('official', true)`
+        (`AnalyticsController.php:38`): omit it (or send a truthy value) for
+        the official view; send `0` / `false` for the working view. The
+        resolved value is echoed back as `official_only` in the response.
+
+        Effect after T9-impl: controls the **non-D/V fields only**
+        (`families`, `water`, `fp_users`, `fp_non_users` - working records
+        included when false; `members` is insensitive either way). It has
+        **no effect** on `deworming_doses` / `vitamin_a_doses`, which are
+        always received-gated (see `x-dv-gating-decision`).
+      schema:
+        type: boolean
+        default: true
+
+  responses:
+    Unauthenticated:
+      description: |
+        `401` - no token, an expired token, or an account with
+        `is_active = false`. Body: `{"message": "Unauthenticated."}`
+
+        JSON rendering is guaranteed: `ForceJsonResponse` is appended to the
+        `api` middleware group and `shouldRenderJsonWhen` covers `api/*`
+        (`bootstrap/app.php:20-29`), and there is no custom exception handler
+        (`app/Exceptions` does not exist).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/MessageOnlyError'
+          examples:
+            unauthenticated:
+              value:
+                message: Unauthenticated.
+
+  schemas:
+    AnalyticsSummary:
+      type: object
+      description: |
+        The analytics summary envelope. Always `{ data: { ...nine fields... } }`
+        (`AnalyticsController.php:54-64`). Counts are plain integers; `water`
+        is a breakdown object. No pagination, no meta key.
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [calendar_year, official_only, families, water, deworming_doses, vitamin_a_doses, fp_users, fp_non_users, members]
+          properties:
+            calendar_year:
+              type: integer
+              description: |
+                Echoes the resolved `calendar_year` parameter
+                (`AnalyticsController.php:55`).
+            official_only:
+              type: boolean
+              description: |
+                Echoes the resolved `official` parameter
+                (`AnalyticsController.php:56`). A request echo, not a per-field
+                gate indicator: after T9-impl it is true-or-false for the
+                non-D/V fields while the D/V fields stay gated either way.
+            families:
+              type: integer
+              description: |
+                Count of `families` rows for the year in scope
+                (`AnalyticsController.php:57`). Restricted to
+                `OfficialScope::familyIds()` when `official_only` is true;
+                widened to all working rows when false (pre-existing,
+                unchanged).
+            water:
+              type: object
+              description: |
+                Breakdown of the same family query behind `families`, grouped
+                by `water_sanitation`: `{ "<value>": count, ... }`
+                (`AnalyticsController.php:58` - `groupBy` + `pluck('c',
+                'water_sanitation')`). Follows exactly the `families`
+                official semantics, because it is the same query.
+              additionalProperties:
+                type: integer
+            deworming_doses:
+              type: integer
+              description: |
+                Count of `deworming_records` rows for the year in scope
+                (`AnalyticsController.php:59`). AMENDED: always restricted to
+                `OfficialScope::receivedMap(calendar_year)['deworming']`,
+                regardless of `official_only`. An un-received dose contributes
+                nothing under any parameter combination.
+            vitamin_a_doses:
+              type: integer
+              description: |
+                Count of `vitamin_a_records` rows for the year in scope
+                (`AnalyticsController.php:60`). AMENDED: always restricted to
+                `OfficialScope::receivedMap(calendar_year)['vitamin_a']`,
+                regardless of `official_only`. An un-received dose contributes
+                nothing under any parameter combination.
+            fp_users:
+              type: integer
+              description: |
+                Count of `family_planning_records` rows for the year in scope
+                with `status = 'User'` (`AnalyticsController.php:61`).
+                Restricted to `receivedMap(calendar_year)['family_planning']`
+                when `official_only` is true; widened when false (pre-existing
+                family-planning semantics, unchanged - the user's prohibition
+                is D/V-only per finding 13's precedent).
+            fp_non_users:
+              type: integer
+              description: |
+                Count of `family_planning_records` rows for the year in scope
+                with `status = 'Non-user'` (`AnalyticsController.php:62`).
+                Same official semantics as `fp_users` (pre-existing,
+                unchanged).
+            members:
+              type: integer
+              description: |
+                Count of members whose household's family is in the year
+                (`AnalyticsController.php:63` - `Member::whereHas(...)`).
+                Insensitive to `official` on either branch: no official filter
+                exists for this field today, and T9-impl must not add one.
+
+    # ---- errors -----------------------------------------------------------
+    MessageOnlyError:
+      type: object
+      description: |
+        Laravel's message-only error body. This endpoint's only error code is
+        `401`, which always carries exactly this shape with
+        `message: "Unauthenticated."`.
+      required: [message]
+      properties:
+        message:
+          type: string
+
+x-grounding:
+  authored-in-phase: T9-contract
+  implements: none - T9-contract is a document-only phase; T9-impl writes the code.
+  read-at-commit: '640bbf5'
+  route:
+    - path: GET /api/analytics/summary
+      origin: "routes/api.php:72, inside the auth:sanctum group opened at routes/api.php:23; no role: middleware, so every role reaches it"
+  auth-shape-origins:
+    - shape: 401 unauthenticated
+      origin: "Laravel sanctum default { message: 'Unauthenticated.' }; JSON guaranteed by ForceJsonResponse + shouldRenderJsonWhen for api/* (bootstrap/app.php:20-29); no app/Exceptions handler"
+  param-origins:
+    - param: calendar_year
+      origin: "AnalyticsController.php:13 - $request->integer('calendar_year', (int) date('Y')); drives the calendar_year filter and receivedMap($year)"
+    - param: barangay_id
+      origin: "AnalyticsController.php:20,22-24 - optional; clamped to own scope for bhw/bhw-head, ignored (not refused) when out of scope"
+    - param: cluster_id
+      origin: "AnalyticsController.php:21,25-27 - optional; clamped to own scope for rhm/rhm-head, ignored (not refused) when out of scope"
+    - param: purok
+      origin: "AnalyticsController.php:34 (family where) and :40 (passed to OfficialScope::familyIds); exact-match family filter only"
+    - param: official
+      origin: "AnalyticsController.php:38 - $request->boolean('official', true); echoed as official_only at :56; pre-T9-impl it also gates scopeDoses at :48"
+  response-shape-origins:
+    - shape: 200 analytics summary
+      origin: "AnalyticsController.php:54-64 - { data: { calendar_year, official_only, families, water, deworming_doses, vitamin_a_doses, fp_users, fp_non_users, members } }; water is groupBy water_sanitation + pluck('c', 'water_sanitation') at :58; fp counts filter status User/Non-user at :61-62; members is whereHas with no official filter at :63"
+    - shape: D/V gate (pre-T9-impl code this contract amends)
+      origin: "AnalyticsController.php:43-53 - scopeDoses() gates on receivedMap($year)[$rtype] only inside if ($officialOnly) at :48-51; T9-impl makes the D/V branch unconditional"
+    - shape: no other status code
+      origin: "No validation, no route-model binding, no role middleware and no abort path anywhere in summary() (:12-65); the only non-200 is the sanctum 401 raised before the controller runs"
+  code-facts-recorded-not-changed:
+    - "The PWA Analytics page sends the official flag on every request as official: officialOnly ? 1 : 0 via its Official only (PHN-received) checkbox (HealthlinkPWA/src/features/analytics/InfoPages.jsx:14,25,73); the earlier no-caller claim (plan section 10 Ruling 2) is corrected here. T9-impl made unchecking the box safe: ?official=0 widens only the non-D/V fields."
+    - "members is insensitive to official on either branch (AnalyticsController.php:63); the contract records that as-is rather than claiming a widening effect."
+    - "This file changes no source: AnalyticsController.php and routes/api.php are untouched by T9-contract; the gate amendment is T9-impl's work."

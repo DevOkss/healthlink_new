@@ -2,7 +2,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Download, RefreshCw, Plus, Pencil, ChevronDown, ChevronRight,
-  Syringe, Trash2, ClipboardList, Search, Upload, WifiOff,
+  Trash2, ClipboardList, Search,
 } from 'lucide-react'
 import api from '../../services/api'
 import { useAuth } from '../../services/auth'
@@ -12,13 +12,12 @@ import { Modal, Field } from '../../components/modals/Modal'
 import { useModal } from '../../components/modals/useModal'
 import { inputCls } from '../../lib/form'
 import { formatDate, formatAge } from '../../lib/format'
-import { ageMonths, ageYears, eligibleDeworming, eligibleFamilyPlanning, eligibleVitaminA } from '../../lib/eligibility'
+import { eligibleFamilyPlanning } from '../../lib/eligibility'
 import { useToast } from '../../components/ui/Toaster'
 import { cachedAssignment } from '../../lib/assignment'
-import { roundFromDate } from '../../lib/preload'
 import { downloadOfflineCopy, downloadHouseholdCopy } from '../../lib/preload'
-import { db, queueOp, queueUpdate, allRows, getMeta, clearDeviceData, pendingCreates, SYNC } from '../../services/db'
-import { syncOne, syncOutbox, syncServiceCreates, retryItem, discardItem } from '../../services/sync'
+import { db, queueOp, queueUpdate, allRows, getMeta, clearDeviceData, SYNC } from '../../services/db'
+import { syncOne, syncOutbox, retryItem, discardItem } from '../../services/sync'
 
 // Write server results (or intended offline changes) straight into the
 // on-device copy so the page reflects them instantly — no waiting for the
@@ -43,32 +42,20 @@ async function patchQueuedCreate(outboxId, patch) {
 
 const EMPTY_MEMBER = { first_name: '', middle_name: '', last_name: '', birth_date: '', sex: 'Female', relationship: '', civil_status: 'Single', philhealth_id: '' }
 const SURVEY_TYPES = [
-  { value: 'deworming', label: 'Deworming', icon: Syringe },
-  { value: 'vitamin_a', label: 'Vitamin A', icon: Syringe },
   { value: 'family_planning', label: 'Family Planning', icon: ClipboardList },
 ]
-const OUTBOX_ENTITY = { deworming: 'deworming', vitamin_a: 'vitaminA', family_planning: 'familyPlanning' }
+const OUTBOX_ENTITY = { family_planning: 'familyPlanning' }
 
-// Eligibility per survey type (§8). Members outside the range cannot be
-// recorded — the server enforces the same rule, this explains it upfront.
-function eligibility(mem, type) {
+// Eligibility (§8). Members outside the range cannot be recorded — the server
+// enforces the same rule, this explains it upfront.
+function eligibility(mem) {
   if (!mem?.birthDate) return { ok: false, reason: 'Birth date is required to check eligibility.' }
-  if (type === 'deworming') {
-    const ok = eligibleDeworming(mem.birthDate)
-    return { ok, reason: ok ? '' : `Age ${ageYears(mem.birthDate)} — deworming covers ages 1–19.` }
-  }
-  if (type === 'vitamin_a') {
-    const ok = eligibleVitaminA(mem.birthDate)
-    return { ok, reason: ok ? '' : `Age ${ageMonths(mem.birthDate)} months — Vitamin A covers 6–59 months.` }
-  }
   const ok = eligibleFamilyPlanning(mem.birthDate, mem.sex)
   return { ok, reason: ok ? '' : 'Family planning covers women aged 15 and above.' }
 }
 
 function EligBadges({ mem, counts, onPick }) {
   const specs = [
-    ['D', 'deworming', eligibleDeworming(mem.birthDate)],
-    ['V', 'vitamin_a', eligibleVitaminA(mem.birthDate)],
     ['FP', 'family_planning', eligibleFamilyPlanning(mem.birthDate, mem.sex)],
   ]
   return (
@@ -92,7 +79,7 @@ function EligBadges({ mem, counts, onPick }) {
 
 // Survey types this member can actually take (birth date + sex, §8).
 function eligibleTypes(mem) {
-  return SURVEY_TYPES.filter((t) => eligibility(mem, t.value).ok)
+  return SURVEY_TYPES.filter(() => eligibility(mem).ok)
 }
 
 // Offline-first collection workspace (BHW). Downloaded barangay records live
@@ -146,15 +133,15 @@ export function OfflinePage() {
     return () => { alive = false }
   }, [expandedHh])
 
-  const ENTITY_TO_TYPE = { deworming: 'deworming', vitaminA: 'vitamin_a', familyPlanning: 'family_planning' }
+  const ENTITY_TO_TYPE = { familyPlanning: 'family_planning' }
   // Per-member record counts across server + offline copy + queue (deduped).
   // Keys may be numeric server ids or q:<id> temp refs for unsynced rows.
   const svcCounts = (householdServerId, memberRef) => {
     const out = {}
-    const cachedByType = { deworming: cacheDew || [], vitamin_a: cacheVit || [], family_planning: cacheFp || [] }
+    const cachedByType = { family_planning: cacheFp || [] }
     const serverByType = hhSvc[householdServerId] || {}
     const queued = (outbox || []).filter((o) => o.synced === SYNC.PENDING && o.op === 'create' && o.payload?.member_id === memberRef)
-    for (const t of ['deworming', 'vitamin_a', 'family_planning']) {
+    for (const t of ['family_planning']) {
       const serverIds = new Set(((serverByType[t] || []).filter((d) => d.member_id === memberRef)).map((d) => d.id))
       let n = serverIds.size
       n += cachedByType[t].filter((d) => d.memberServerId === memberRef && !serverIds.has(d.serverId)).length
@@ -284,9 +271,9 @@ export function OfflinePage() {
   const [editMember, setEditMember] = useState(null)
   const [mform, setMform] = useState(EMPTY_MEMBER)
   const [surveyMember, setSurveyMember] = useState(null)
-  const [surveyType, setSurveyType] = useState('deworming')
+  const [surveyType, setSurveyType] = useState('family_planning')
   const [recView, setRecView] = useState(null) // { member, type } — existing records modal
-  const [sform, setSform] = useState({ date_given: new Date().toISOString().slice(0, 10), deworming_type: 'Albendazole', quantity: '', remarks: '', calendar_year: new Date().getFullYear(), status: 'User', is_pregnant: false, method_used: '', occupation: '', education: '', number_of_children: 0, monthly_income: '', partner_member_id: '' })
+  const [sform, setSform] = useState({ calendar_year: new Date().getFullYear(), status: 'User', is_pregnant: false, method_used: '', occupation: '', education: '', number_of_children: 0, monthly_income: '', partner_member_id: '' })
 
   useEffect(() => {
     if (lockedToOwn && !famForm.barangay_id && ownBarangays[0]) {
@@ -425,25 +412,16 @@ export function OfflinePage() {
   const saveSurvey = useMutation({
     mutationFn: async () => {
       const base = { member_id: surveyMember._ref ?? surveyMember.serverId, calendar_year: +sform.calendar_year }
-      // Deworming and Vitamin A are semiannual, so each record carries the round
-      // it belongs to. Family planning is an annual record and has no round.
-      const round = surveyType === 'family_planning' ? undefined : (sform.round ?? roundFromDate(sform.date_given))
-      const payload = surveyType === 'deworming'
-        ? { ...base, date_given: sform.date_given, round, deworming_type: sform.deworming_type, quantity: sform.quantity, remarks: sform.remarks || undefined }
-        : surveyType === 'vitamin_a'
-          ? { ...base, date_given: sform.date_given, round, quantity: sform.quantity, remarks: sform.remarks || undefined }
-          : {
-            ...base, status: sform.status, is_pregnant: !!sform.is_pregnant,
-            method_used: sform.method_used || undefined, occupation: sform.occupation || undefined,
-            education: sform.education || undefined, number_of_children: +sform.number_of_children || 0,
-            monthly_income: sform.monthly_income || undefined,
-            partner_member_id: sform.partner_member_id === '' || sform.partner_member_id == null
-              ? undefined
-              : (Number.isNaN(+sform.partner_member_id) ? sform.partner_member_id : +sform.partner_member_id),
-          }
+      const payload = {
+        ...base, status: sform.status, is_pregnant: !!sform.is_pregnant,
+        method_used: sform.method_used || undefined, occupation: sform.occupation || undefined,
+        education: sform.education || undefined, number_of_children: +sform.number_of_children || 0,
+        monthly_income: sform.monthly_income || undefined,
+        partner_member_id: sform.partner_member_id === '' || sform.partner_member_id == null
+          ? undefined
+          : (Number.isNaN(+sform.partner_member_id) ? sform.partner_member_id : +sform.partner_member_id),
+      }
       const label = `${surveyMember.firstName} ${surveyMember.lastName}`
-      need(payload.date_given || surveyType === 'family_planning', 'Date given')
-      if (surveyType !== 'family_planning') need(payload.quantity, 'Quantity')
       await queueOp(OUTBOX_ENTITY[surveyType], 'create', { ...payload, type: surveyType, member_label: label })
       return { offline: true, payload }
     },
@@ -484,40 +462,7 @@ export function OfflinePage() {
     onError: () => toast.error('Sync failed — check connection and try again.'),
   })
 
-  // Deworming and Vitamin A run twice a year and are submitted as their own
-// batches, so they get a separate push that sends only their own queued
-// records. Nothing else in the queue is touched.
-const SERVICE_ENTITIES = ['deworming', 'vitaminA']
-const { data: pendingServices = [] } = useQuery({
-  queryKey: ['pending-services', pending.length],
-  queryFn: () => pendingCreates(SERVICE_ENTITIES),
-  enabled: pending.length > 0,
-})
-const [svcOnline, setSvcOnline] = useState(() => navigator.onLine)
-useEffect(() => {
-  const up = () => setSvcOnline(true)
-  const down = () => setSvcOnline(false)
-  window.addEventListener('online', up)
-  window.addEventListener('offline', down)
-  return () => { window.removeEventListener('online', up); window.removeEventListener('offline', down) }
-}, [])
-
-const syncServices = useMutation({
-  mutationFn: () => syncServiceCreates(SERVICE_ENTITIES),
-  onSuccess: async ({ ok, blocked, failed, total, errors }) => {
-    qc.invalidateQueries({ queryKey: ['outbox-pending'] })
-    qc.invalidateQueries({ queryKey: ['pending-services'] })
-    if (total === 0) { toast.info('No Deworming or Vitamin A records waiting to add.'); return }
-    if (ok > 0) await refreshAfterSync(true)
-    if (failed > 0) toast.error(`${ok} added, ${failed} need review.${errors?.[0] ? ` First error: ${errors[0]}` : ''}`)
-    else if (blocked > 0) toast.info(`${ok} added. ${blocked} held back — sync the household data first, then try again.`)
-    else if (ok > 0) toast.success(`Added ${ok} Deworming/Vitamin A record${ok === 1 ? '' : 's'} to the server. Ready to submit.`)
-    else if (ok === 0 && blocked === 0) toast.info('Nothing was added.')
-  },
-  onError: () => toast.error('Could not add the service records — check your connection and try again.'),
-})
-
-const searchHouseholds = async () => {
+  const searchHouseholds = async () => {
     const q = hhQuery.trim()
     if (q.length < 2) return
     setHhSearching(true)
@@ -568,7 +513,7 @@ const searchHouseholds = async () => {
   const openSurvey = (mem, hhKey) => {
     setSurveyMember({ ...mem, _ref: rowKey(mem), _hhKey: hhKey })
     const first = eligibleTypes(mem)[0]
-    setSurveyType(first ? first.value : 'deworming')
+    setSurveyType(first ? first.value : 'family_planning')
     setSform((f) => ({ ...f, partner_member_id: '' }))
     surveyModal.openModal()
   }
@@ -625,7 +570,7 @@ const searchHouseholds = async () => {
     setRecView({ member: mem, type })
     recModal.openModal()
   }
-  const surveyElig = eligibility(surveyMember, surveyType)
+  const surveyElig = eligibility(surveyMember)
 
   const hhMembers = (hhId) => memByHh.get(hhId) || []
   const famMembers = (famId) => (hhByFam.get(famId) || []).flatMap((h) => memByHh.get(h.serverId) || [])
@@ -819,40 +764,6 @@ const searchHouseholds = async () => {
           </div>
           <p className="mt-1 text-xs text-bodytext">Synced records are deleted from this device automatically.</p>
 
-          {/* Deworming and Vitamin A are semiannual and submitted as their own
-              batches, so they push separately from the household queue. */}
-          <div className="mt-4 rounded-lg border border-ld bg-slate-50 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-slate-700">Deworming &amp; Vitamin A</p>
-                <p className="text-xs text-bodytext">
-                  {pendingServices.length} record{pendingServices.length === 1 ? '' : 's'} waiting to add
-                </p>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={syncServices.isPending || pendingServices.length === 0 || !svcOnline}
-                onClick={() => syncServices.mutate()}
-                title={!svcOnline
-                  ? 'Needs a connection — these records are added straight to the server'
-                  : 'Adds only Deworming and Vitamin A records. Household records are not touched.'}
-              >
-                {syncServices.isPending
-                  ? <><Spinner /> Adding…</>
-                  : <><Upload size={15} /> Add to server ({pendingServices.length})</>}
-              </Button>
-            </div>
-            <p className="mt-1.5 text-xs text-bodytext">
-              These run twice a year. Adding them here sends only these records — your household data stays as it
-              is. They then follow the usual route: submit → BHW Head → RHM → PHN.
-            </p>
-            {!svcOnline && (
-              <p className="mt-1.5 flex items-center gap-1 text-xs font-medium text-error">
-                <WifiOff size={12} /> You are offline. These records need a connection to be added.
-              </p>
-            )}
-          </div>
           {attention.length > 0 && (
             <div className="mt-3 rounded-lg border border-error/30 bg-red-50 p-3">
               <p className="text-xs font-semibold text-error">
@@ -1113,7 +1024,7 @@ const searchHouseholds = async () => {
           )}
           <div className="flex gap-2">
             {SURVEY_TYPES.map((t) => {
-              const e = surveyMember ? eligibility(surveyMember, t.value) : { ok: true, reason: '' }
+              const e = surveyMember ? eligibility(surveyMember) : { ok: true, reason: '' }
               const active = surveyType === t.value
               return (
                 <button
@@ -1130,34 +1041,6 @@ const searchHouseholds = async () => {
               )
             })}
           </div>
-          {(surveyType === 'deworming' || surveyType === 'vitamin_a') && (
-            <div className="grid grid-cols-3 gap-3">
-              <Field label="Date given"><input className={inputCls} type="date" value={sform.date_given} onChange={(e) => setSform({ ...sform, date_given: e.target.value })} /></Field>
-              <Field label="Calendar year"><input className={inputCls} type="number" value={sform.calendar_year} onChange={(e) => setSform({ ...sform, calendar_year: +e.target.value })} /></Field>
-              {/* Deworming and Vitamin A run twice a year. The round defaults from
-                  the date given, but can be corrected when a late or make-up
-                  round is being recorded. */}
-              <Field label="Round">
-                <select className={inputCls} value={sform.round ?? roundFromDate(sform.date_given)} onChange={(e) => setSform({ ...sform, round: +e.target.value })}>
-                  <option value={1}>1st Round</option>
-                  <option value={2}>2nd Round</option>
-                </select>
-              </Field>
-            </div>
-          )}
-          {surveyType === 'deworming' && (
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Deworming type">
-                <select className={inputCls} value={sform.deworming_type} onChange={(e) => setSform({ ...sform, deworming_type: e.target.value })}>
-                  <option>Albendazole</option><option>Mebendazole</option>
-                </select>
-              </Field>
-              <Field label="Quantity"><input className={inputCls} placeholder="e.g. 1 tab" value={sform.quantity} onChange={(e) => setSform({ ...sform, quantity: e.target.value })} /></Field>
-            </div>
-          )}
-          {surveyType === 'vitamin_a' && (
-            <Field label="Quantity"><input className={inputCls} placeholder="e.g. 1 capsule" value={sform.quantity} onChange={(e) => setSform({ ...sform, quantity: e.target.value })} /></Field>
-          )}
           {surveyType === 'family_planning' && (
             <>
               <div className="grid grid-cols-3 gap-3">
@@ -1200,9 +1083,6 @@ const searchHouseholds = async () => {
                 </>
               )}
             </>
-          )}
-          {(surveyType === 'deworming' || surveyType === 'vitamin_a') && (
-            <Field label="Remarks"><input className={inputCls} value={sform.remarks} onChange={(e) => setSform({ ...sform, remarks: e.target.value })} /></Field>
           )}
         </div>
       </Modal>

@@ -128,6 +128,15 @@ class RecordPresenter {
             ->get()
             ->keyBy('family.calendar_year');
 
+        // L4 gate for the two closed types: a history count must exclude
+        // un-received D/V rows. The received set is fetched once (year-agnostic)
+        // and each row is judged against its own calendar_year by id membership,
+        // so a 2025 count never absorbs a 2026 row and vice versa. The
+        // family_planning count is deliberately ungated.
+        // (An empty id list compiles to `0 = 1` in the query builder, i.e.
+        // "match nothing" - never "no constraint".)
+        $received = OfficialServiceRecords::receivedByType(null);
+
         $years = [];
         foreach ($households as $year => $h) {
             $memberIds = $h->members->pluck('id')->all();
@@ -147,8 +156,10 @@ class RecordPresenter {
                     'is_head' => (bool) $m->is_head,
                 ])->values()->all(),
                 'services' => $memberIds ? [
-                    'deworming' => DewormingRecord::whereIn('member_id', $memberIds)->count(),
-                    'vitamin_a' => VitaminARecord::whereIn('member_id', $memberIds)->count(),
+                    'deworming' => DewormingRecord::whereIn('member_id', $memberIds)
+                        ->whereIn('id', $received['deworming'])->count(),
+                    'vitamin_a' => VitaminARecord::whereIn('member_id', $memberIds)
+                        ->whereIn('id', $received['vitamin_a'])->count(),
                     'family_planning' => FamilyPlanningRecord::whereIn('member_id', $memberIds)->count(),
                 ] : ['deworming' => 0, 'vitamin_a' => 0, 'family_planning' => 0],
             ];
@@ -173,16 +184,26 @@ class RecordPresenter {
         $household->loadMissing('family.barangay', 'members');
 
         $ids = $household->members->pluck('id')->all();
-        $group = function (string $class, string $order) use ($ids, $perService) {
+        // L4 gate for the two closed types. The received set is applied inside
+        // the query so an un-received dose never reaches a member's array — and
+        // it is applied BEFORE the per-service limit: filtering after truncation
+        // would let un-received rows crowd official ones out of the kept set.
+        // A null $receivedIds means "not gated" (family_planning).
+        $received = OfficialServiceRecords::receivedByType(null);
+        $group = function (string $class, string $order, ?array $receivedIds = null) use ($ids, $perService) {
             if (!$ids) return collect();
-            return $class::whereIn('member_id', $ids)
-                ->orderByDesc($order)
-                ->limit($perService * max(1, count($ids)))
-                ->get();
+            $q = $class::whereIn('member_id', $ids);
+            if ($receivedIds !== null) {
+                // No received row of this type means no match at all, not "no
+                // constraint" — so skip the query rather than lean on the ORM.
+                if (!$receivedIds) return collect();
+                $q->whereIn('id', $receivedIds);
+            }
+            return $q->orderByDesc($order)->limit($perService * max(1, count($ids)))->get();
         };
         $byMember = [
-            'deworming' => $group(DewormingRecord::class, 'date_given')->groupBy('member_id'),
-            'vitamin_a' => $group(VitaminARecord::class, 'date_given')->groupBy('member_id'),
+            'deworming' => $group(DewormingRecord::class, 'date_given', $received['deworming'])->groupBy('member_id'),
+            'vitamin_a' => $group(VitaminARecord::class, 'date_given', $received['vitamin_a'])->groupBy('member_id'),
             'family_planning' => $group(FamilyPlanningRecord::class, 'created_at')->groupBy('member_id'),
         ];
 

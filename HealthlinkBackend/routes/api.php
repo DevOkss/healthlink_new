@@ -35,6 +35,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::put('/clusters/{cluster}/barangays', [OrgController::class, 'setClusterBarangays']);
         Route::post('/barangays', [OrgController::class, 'storeBarangay']);
         Route::put('/barangays/{barangay}', [OrgController::class, 'updateBarangay']);
+        Route::delete('/barangays/{barangay}', [OrgController::class, 'destroyBarangay']);
         Route::post('/assign-user-cluster', [OrgController::class, 'assignUserCluster']);
         Route::post('/assign-cluster-head', [OrgController::class, 'assignClusterHead']);
     });

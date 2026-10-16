@@ -159,6 +159,20 @@ class SubmissionController extends Controller {
         $submission->load(['items', 'actions.user', 'submitter']);
         // Reviewers need the actual record values, not just "type #id", so the
         // stored pairs are expanded into the same shape the All Records feed uses.
+        //
+        // The official gate: a Deworming or Vitamin A row is withheld until the
+        // PHN has received it — omitted from the array, not 404'd, because the
+        // submission itself is legitimately visible to its owner and its
+        // reviewers. `items` stays unfiltered (it stores only type#id pairs and
+        // carries no clinical detail). household / member / family_planning
+        // hydrate exactly as before — family planning is still BHW-collected
+        // working data and must not be hidden from its creator.
+        $official = \App\Services\OfficialServiceRecords::receivedByType((int) $submission->calendar_year);
+        $records = array_values(array_filter(
+            \App\Services\RecordPresenter::hydrateItems($submission->items),
+            fn($row) => !\App\Services\OfficialServiceRecords::isClosedType($row['record_type'])
+                || in_array((int) $row['record_id'], $official[$row['record_type']], true)
+        ));
         return response()->json(['data' => [
             'id' => $submission->id,
             'submission_type' => $submission->submission_type,
@@ -173,7 +187,7 @@ class SubmissionController extends Controller {
             'created_at' => $submission->created_at,
             'submitter' => $submission->submitter,
             'items' => $submission->items,
-            'records' => \App\Services\RecordPresenter::hydrateItems($submission->items),
+            'records' => $records,
             'actions' => $submission->actions,
         ]]);
     }

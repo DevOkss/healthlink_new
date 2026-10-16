@@ -1,7 +1,7 @@
 export const roleSlug = (user) => user?.role?.slug || user?.role || ''
 
 export const NAV_BY_ROLE = {
-  admin: ['dashboard', 'users', 'clusters', 'wra'],
+  admin: ['dashboard', 'users', 'clusters'],
   // Reviewing roles read the unified official record feed instead of WRA —
   // they don't collect FP data, so they need every record type in one place.
   'bhw-head': ['dashboard', 'users', 'submissions', 'records', 'analytics', 'reports'],

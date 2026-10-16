@@ -45,7 +45,11 @@ class AnalyticsController extends Controller {
                 ->when(!$barangayId && in_array($slug, ['bhw', 'bhw-head'], true) && !empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds))
                 ->when($clusterId, fn($w) => $w->where('cluster_id', $clusterId))
                 ->when(!$clusterId && in_array($slug, ['rhm', 'rhm-head'], true) && !empty($clusterIds), fn($w) => $w->whereIn('cluster_id', $clusterIds));
-            if ($officialOnly) {
+            // D/V doses are always received-gated for every role: the closed
+            // types carry no opt-out, so ?official=0 widens only the non-D/V
+            // fields. family_planning keeps its pre-existing official semantics.
+            $gate = $officialOnly || \App\Services\OfficialServiceRecords::isClosedType($rtype);
+            if ($gate) {
                 $ids = \App\Services\OfficialScope::receivedMap($year)[$rtype] ?? [];
                 $q->whereIn('id', $ids);
             }

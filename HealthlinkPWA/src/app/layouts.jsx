@@ -32,7 +32,6 @@ const SECTIONS_BY_ROLE = {
   admin: [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Manage', keys: ['users', 'clusters'] },
-    { heading: 'Records', keys: ['wra'] },
   ],
   'bhw-head': [
     { heading: 'Overview', keys: ['dashboard'] },

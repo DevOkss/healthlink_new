@@ -106,6 +106,18 @@ class RecordsController extends Controller {
         $rec = $q->find($id);
         if (!$rec) return response()->json(['message' => 'Record not found in your scope.'], 404);
 
+        // The official gate for the two closed types. The list sibling already
+        // builds its rows from receivedInScope(); this single-record path used
+        // to serve the same un-received dose by id. The refusal reuses this
+        // endpoint's own not-found body verbatim, so "exists but not received"
+        // is byte-identical to "does not exist" — anything else is an oracle
+        // for dose ids. household, member, wra and family_planning keep their
+        // scope-only path unchanged.
+        if (\App\Services\OfficialServiceRecords::isClosedType($type)
+            && !\App\Services\OfficialServiceRecords::isOfficial($type, (int) $rec->id, (int) $rec->calendar_year)) {
+            return response()->json(['message' => 'Record not found in your scope.'], 404);
+        }
+
         return response()->json([
             'data' => \App\Services\RecordPresenter::row($type, $rec),
             'household' => \App\Services\RecordPresenter::householdDetail($rec),

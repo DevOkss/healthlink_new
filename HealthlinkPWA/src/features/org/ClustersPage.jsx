@@ -1,12 +1,54 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { Network, Pencil, ArrowRightLeft, X } from 'lucide-react'
+import { Network, Pencil, ArrowRightLeft, Trash2, X } from 'lucide-react'
 import api from '../../services/api'
 import { PageHeader, Button, Card, Badge, Spinner, Updating } from '../../components/ui/ui'
 import { Modal, Field } from '../../components/modals/Modal'
 import { useModal } from '../../components/modals/useModal'
 import { inputCls } from '../../lib/form'
 import { useToast } from '../../components/ui/Toaster'
+
+// Editable/deletable barangay row. Barangays render in two places — inside a
+// cluster card and in the Unassigned card — and both must carry the same
+// controls, so the row lives here and neither list can drift from the other.
+function BarangayRow({ barangay, onEdit, onDelete }) {
+  return (
+    <li className="flex items-center justify-between gap-2 py-1.5 text-slate-700">
+      <span className="min-w-0 truncate">{barangay.name}</span>
+      <span className="flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          onClick={() => onEdit(barangay)}
+          title={`Edit ${barangay.name}`}
+          aria-label={`Edit ${barangay.name}`}
+          className="rounded p-1 text-bodytext hover:text-primary"
+        >
+          <Pencil size={14} />
+        </button>
+        <button
+          type="button"
+          onClick={() => onDelete(barangay)}
+          title={`Delete ${barangay.name}`}
+          aria-label={`Delete ${barangay.name}`}
+          className="rounded p-1 text-bodytext hover:text-error"
+        >
+          <Trash2 size={14} />
+        </button>
+      </span>
+    </li>
+  )
+}
+
+// "4 families, 2 submissions" — the counts the server sends alongside a
+// 409 has_dependents, so a blocked delete can say exactly what is holding the
+// barangay instead of a generic error.
+function dependentsSummary({ families = 0, submissions = 0, assignments = 0 } = {}) {
+  const parts = []
+  if (families) parts.push(`${families} ${families === 1 ? 'family' : 'families'}`)
+  if (submissions) parts.push(`${submissions} ${submissions === 1 ? 'submission' : 'submissions'}`)
+  if (assignments) parts.push(`${assignments} staff ${assignments === 1 ? 'assignment' : 'assignments'}`)
+  return parts.join(', ')
+}
 
 export function ClustersPage() {
   const qc = useQueryClient()
@@ -19,6 +61,12 @@ export function ClustersPage() {
   const [checked, setChecked] = useState([])
   const [search, setSearch] = useState('')
   const [confirming, setConfirming] = useState(null) // {moves:[], removals:[], headChanged}
+  const barangayEditModal = useModal()
+  const [editingBarangay, setEditingBarangay] = useState(null)
+  const [bName, setBName] = useState('')
+  const [bCode, setBCode] = useState('')
+  const [bCluster, setBCluster] = useState('')
+  const [deletingBarangay, setDeletingBarangay] = useState(null)
 
   const { data: clusters, isLoading, isFetching, isError, refetch } = useQuery({ queryKey: ['clusters'], queryFn: async () => (await api.get('/clusters')).data.data })
   const { data: barangays } = useQuery({ queryKey: ['barangays'], queryFn: async () => (await api.get('/barangays')).data.data })
@@ -84,6 +132,61 @@ export function ClustersPage() {
     onError: (e) => toast.error(e.response?.data?.message || 'Could not remove.'),
   })
 
+  const openBarangayEdit = (barangay) => {
+    setEditingBarangay(barangay)
+    setBName(barangay.name)
+    setBCode(barangay.code || '')
+    setBCluster(barangay.cluster_id ? String(barangay.cluster_id) : '')
+    barangayEditModal.openModal()
+  }
+
+  const openBarangayDelete = (barangay) => setDeletingBarangay(barangay)
+
+  // Sends only the editable fields; null clears code / unassigns the cluster.
+  const updateBarangay = useMutation({
+    mutationFn: async ({ id, name, code, cluster_id }) => (await api.put(`/barangays/${id}`, { name, code, cluster_id })).data,
+    onSuccess: (_r, v) => {
+      refresh()
+      barangayEditModal.close()
+      toast.success(`${v.name} saved.`)
+    },
+    onError: (e) => {
+      const data = e.response?.data
+      toast.error(data?.errors?.code?.[0] || data?.message || 'Could not save the barangay.')
+    },
+  })
+
+  const saveBarangay = () => {
+    updateBarangay.mutate({
+      id: editingBarangay.id,
+      name: bName.trim(),
+      code: bCode.trim() || null,
+      cluster_id: bCluster ? Number(bCluster) : null,
+    })
+  }
+
+  // A 409 has_dependents is a protective outcome, not a failure: nothing was
+  // deleted and the row stays. The server's reason (with the blocking counts)
+  // is shown as information, not as an error.
+  const deleteBarangay = useMutation({
+    mutationFn: async (barangay) => (await api.delete(`/barangays/${barangay.id}`)).data,
+    onSuccess: (_r, barangay) => {
+      refresh()
+      setDeletingBarangay(null)
+      toast.success(`${barangay.name} deleted.`)
+    },
+    onError: (e, barangay) => {
+      setDeletingBarangay(null)
+      const data = e.response?.data
+      if (data?.code === 'has_dependents') {
+        const counts = dependentsSummary(data.dependents)
+        toast.info(counts ? `${data.message} (${counts})` : data.message)
+        return
+      }
+      toast.error(data?.message || `Could not delete ${barangay.name}.`)
+    },
+  })
+
   const afterSave = async (clusterId) => {
     try {
       await setMembers.mutateAsync(clusterId)
@@ -138,7 +241,7 @@ export function ClustersPage() {
     <div>
       <PageHeader
         title="Clusters & Barangays"
-        subtitle="Create clusters, tick barangays to assign them, and designate an RHM Head per cluster."
+        subtitle="Create clusters, tick barangays to assign them, designate an RHM Head per cluster, and edit or delete a barangay from its row."
         crumbs="Home / Clusters"
         icon={Network}
         actions={<Button size="sm" onClick={() => openEdit(null)}>+ New cluster</Button>}
@@ -184,7 +287,7 @@ export function ClustersPage() {
               </span>
             </div>
             <ul className="mt-3 divide-y divide-slate-100 text-sm">
-              {(c.barangays || []).map((b) => <li key={b.id} className="py-1.5 text-slate-700">{b.name}</li>)}
+              {(c.barangays || []).map((b) => <BarangayRow key={b.id} barangay={b} onEdit={openBarangayEdit} onDelete={openBarangayDelete} />)}
             </ul>
             {(c.users || []).length > 0 && (
               <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2">
@@ -254,7 +357,7 @@ export function ClustersPage() {
           <Card className="!border-dashed">
             <h3 className="font-semibold">Unassigned barangays <Badge tone="amber">{unassigned.length}</Badge></h3>
             <ul className="mt-3 divide-y divide-slate-100 text-sm">
-              {unassigned.map((b) => <li key={b.id} className="py-1.5 text-slate-700">{b.name}</li>)}
+              {unassigned.map((b) => <BarangayRow key={b.id} barangay={b} onEdit={openBarangayEdit} onDelete={openBarangayDelete} />)}
             </ul>
             <p className="mt-2 text-xs text-bodytext">Tick them inside a cluster's manager to assign.</p>
           </Card>
@@ -375,6 +478,58 @@ export function ClustersPage() {
             </p>
             <p className="text-xs text-bodytext">
               They will move to <b>{moveConfirm.cluster.name}</b> and lose access to {moveConfirm.from.name}.
+            </p>
+          </div>
+        )}
+      </Modal>
+      {/* Edit one barangay: name, code and cluster. */}
+      <Modal
+        open={barangayEditModal.open}
+        onClose={barangayEditModal.close}
+        title={editingBarangay ? `Edit ${editingBarangay.name}` : 'Edit barangay'}
+        actions={
+          <Button onClick={saveBarangay} disabled={updateBarangay.isPending || !bName.trim()}>
+            {updateBarangay.isPending ? <><Spinner className="text-white" /> Saving…</> : 'Save changes'}
+          </Button>
+        }
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Barangay name"><input className={inputCls} value={bName} onChange={(e) => setBName(e.target.value)} placeholder="e.g. Sta. Cruz" /></Field>
+            <Field label="Code"><input className={inputCls} value={bCode} onChange={(e) => setBCode(e.target.value)} placeholder="e.g. BRG-003" /></Field>
+          </div>
+          <Field label="Cluster">
+            <select className={inputCls} value={bCluster} onChange={(e) => setBCluster(e.target.value)}>
+              <option value="">No cluster (unassigned)</option>
+              {(clusters || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </Field>
+        </div>
+      </Modal>
+      {/* Deleting is two-step: the row's Trash2 only opens this confirmation;
+          the delete itself happens only from this dialog, never on one click. */}
+      <Modal
+        open={!!deletingBarangay}
+        onClose={() => setDeletingBarangay(null)}
+        title={deletingBarangay ? `Delete ${deletingBarangay.name}?` : 'Delete barangay'}
+        actions={
+          <>
+            <Button variant="outline" onClick={() => setDeletingBarangay(null)} disabled={deleteBarangay.isPending}>Cancel</Button>
+            <Button variant="danger" onClick={() => deleteBarangay.mutate(deletingBarangay)} disabled={deleteBarangay.isPending}>
+              {deleteBarangay.isPending ? <><Spinner className="text-white" /> Deleting…</> : 'Delete barangay'}
+            </Button>
+          </>
+        }
+      >
+        {deletingBarangay && (
+          <div className="space-y-2 text-sm text-slate-700">
+            <p>
+              <b>{deletingBarangay.name}</b>{deletingBarangay.code ? ` (${deletingBarangay.code})` : ''} will be
+              removed from the barangay list. This cannot be undone.
+            </p>
+            <p className="text-xs text-bodytext">
+              Barangays that still hold families, submissions or assigned staff are protected — the server
+              refuses to delete them, and nothing is removed.
             </p>
           </div>
         )}

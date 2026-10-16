@@ -3,6 +3,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Barangay;
 use App\Models\Cluster;
+use App\Models\Submission;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -63,11 +64,32 @@ class OrgController extends Controller {
     }
     // Assign a barangay to a cluster (admin)
     public function updateBarangay(Request $request, Barangay $barangay) {
-        $data = $request->validate(['name' => 'sometimes|string', 'cluster_id' => 'sometimes|nullable|exists:clusters,id']);
+        $data = $request->validate(['name' => 'sometimes|string', 'code' => 'sometimes|nullable|string|unique:barangays,code,' . $barangay->id, 'cluster_id' => 'sometimes|nullable|exists:clusters,id']);
         $barangay->fill($data);
         $barangay->save();
         Cache::flush();
         return response()->json(['data' => $barangay->load('cluster')]);
+    }
+    // Guarded hard delete (admin). Every FK to barangays cascades, so a bare
+    // delete would take the barangay's families, households, members, service
+    // records and submissions with it. Refuse while any dependent row exists;
+    // only a barangay holding no health record is deleted.
+    public function destroyBarangay(Request $request, Barangay $barangay) {
+        $dependents = [
+            'families' => $barangay->families()->count(),
+            'submissions' => Submission::where('barangay_id', $barangay->id)->count(),
+            'assignments' => $barangay->users()->count(),
+        ];
+        if (array_sum($dependents) > 0) {
+            return response()->json([
+                'message' => 'Cannot delete this barangay: it still holds health records. Remove or reassign them first.',
+                'code' => 'has_dependents',
+                'dependents' => $dependents,
+            ], 409);
+        }
+        $barangay->delete();
+        Cache::flush();
+        return response()->noContent();
     }
     // Static lists (roles, sanitation types) for forms — cached (§21)
     public function reference() {

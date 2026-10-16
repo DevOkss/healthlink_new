@@ -9,9 +9,19 @@ use App\Services\ScopeService;
 use Illuminate\Http\Request;
 
 class ServiceRecordController extends Controller {
+    // Deworming and Vitamin A are no longer collected in the field. They are
+    // entered by the PHN and are readable only once the PHN has received them,
+    // so they are read-only views over PHN-supplied data. This one pair drives
+    // both the read gate and the closed collection channel; keeping them in a
+    // single constant is what stops the two decisions drifting apart. It is
+    // sourced from OfficialServiceRecords so the pair cannot fork between the
+    // list gate, the closed channel and the by-id reads.
+    private const PHN_ONLY = \App\Services\OfficialServiceRecords::TYPES;
+
     public function options() {
+        // deworming_types is gone: the Deworming and Vitamin A collection
+        // channel is closed, so the drug list no longer drives any form.
         return response()->json(['data' => [
-            'deworming_types' => ['Albendazole', 'Mebendazole'],
             'family_planning_methods' => ['Pills', 'Condom', 'IUD', 'Injectable', 'Implant', 'LAM', 'BTL', 'Vasectomy', 'NFP'],
         ]]);
     }
@@ -33,26 +43,49 @@ class ServiceRecordController extends Controller {
         // no round column, so the filter is ignored there rather than applied
         // to a table that has no such column.
         $round = $request->integer('round') ?: null;
-        if ($round && in_array($round, [1, 2], true) && in_array($rtype, ['deworming', 'vitamin_a'], true)) {
+        if ($round && in_array($round, [1, 2], true) && in_array($rtype, self::PHN_ONLY, true)) {
             $q->where('round', $round);
         }
-        // ?official=1 — only records in PHN-received submissions (Submitted tab).
-        if ($request->boolean('official')) {
-            $ids = \App\Services\OfficialScope::receivedMap($year)[$rtype] ?? [];
-            $q->whereIn('id', $ids);
+
+        // The read gate. A Deworming or Vitamin A record is visible only once the
+        // submission carrying it has been received by the PHN, and this is
+        // unconditional: the same set for every role, with no query parameter,
+        // header or field that can widen it.
+        //
+        // ?official=1 used to switch this on. It is now a no-op, kept only so an
+        // existing caller receives 200 instead of 400. It changes nothing.
+        //
+        // The call must stay unconditional: an empty received list has to produce
+        // an empty page, and whereIn() on an empty array compiles to `0 = 1`
+        // (Illuminate\Database\Query\Grammars\Grammar::whereIn), which is false
+        // for every row rather than "match everything". Skipping the call when
+        // the list is empty would invert that and leak every unapproved record.
+        if (in_array($rtype, self::PHN_ONLY, true)) {
+            $q->whereIn('id', \App\Services\OfficialScope::receivedMap($year)[$rtype] ?? []);
         }
+
         // ?submittable=1 — ready to submit: the member's household data is
         // synced AND officially received, and this record is not in-flight
         // or finalized (Ready tab).
         if ($request->boolean('submittable')) {
-            $officialHh = \App\Services\OfficialScope::householdIds($year);
-            $q->whereHas('member.household', fn($w) => $w->whereIn('id', $officialHh));
-            $busy = \App\Models\Submission::whereIn('status', ['submitted', 'approved', 'forwarded', 'received'])
-                ->when($year, fn($w) => $w->where('calendar_year', $year))
-                ->with('items')->get()
-                ->flatMap(fn($s) => $s->items->where('record_type', $rtype)->pluck('record_id'))
-                ->unique()->values()->toArray();
-            if (!empty($busy)) $q->whereNotIn('id', $busy);
+            if (in_array($rtype, self::PHN_ONLY, true)) {
+                // Abolished for these two types. The ready-to-submit set was the
+                // one place unapproved Deworming and Vitamin A surfaced, which
+                // is exactly what no longer has a collection channel. Empty
+                // whereIn => `0 = 1` => an empty page in the normal envelope.
+                $q->whereIn('id', []);
+            } else {
+                // Family planning is untouched: it keeps its submittable
+                // semantics exactly as before.
+                $officialHh = \App\Services\OfficialScope::householdIds($year);
+                $q->whereHas('member.household', fn($w) => $w->whereIn('id', $officialHh));
+                $busy = \App\Models\Submission::whereIn('status', ['submitted', 'approved', 'forwarded', 'received'])
+                    ->when($year, fn($w) => $w->where('calendar_year', $year))
+                    ->with('items')->get()
+                    ->flatMap(fn($s) => $s->items->where('record_type', $rtype)->pluck('record_id'))
+                    ->unique()->values()->toArray();
+                if (!empty($busy)) $q->whereNotIn('id', $busy);
+            }
         }
         return response()->json($q->paginate($request->integer('per_page', 15)));
     }
@@ -70,6 +103,19 @@ private function resolveRound(array $data): int
 
 public function store(Request $request) {
         $type = $request->get('type', $request->record_type ?? 'deworming');
+
+        // The field collection channel is closed to BHW for these two types.
+        // Checked before anything else so a BHW gets one unambiguous answer and
+        // is never told whether a member was eligible — the channel is closed,
+        // not advisory. Back-office entry by every other role is untouched, which
+        // is what keeps the PHN's annual data and the carry-forward path working.
+        if (in_array($type, self::PHN_ONLY, true) && $request->user()->role?->slug === 'bhw') {
+            return response()->json([
+                'message' => 'Deworming and Vitamin A are no longer collected in the field. Your PHN enters them, and they appear here once received.',
+                'code' => 'collection_closed',
+            ], 403);
+        }
+
         $member = Member::findOrFail($request->member_id);
         if ($type === 'deworming' && !$member->isDewormingEligible()) {
             return response()->json(['message' => 'Member not eligible for deworming (1-19 years old)'], 422);
@@ -149,6 +195,18 @@ public function store(Request $request) {
     public function show(Request $request, string $record) {
         [$rec, $rtype] = $this->resolve($request, $record);
         \App\Services\ScopeService::assertCanAccessRecord($request, $rtype, $rec->id);
+        // The official gate for the two closed types: a dose the PHN has not
+        // received yet must be indistinguishable from one that does not exist,
+        // so it is concealed by raising the very not-found the ORM raises for
+        // an absent id — same class, same message, byte-identical response.
+        // A distinct 403 or message would turn this into an oracle for which
+        // dose ids exist and whether each is approved. Family planning is
+        // deliberately not gated here.
+        if (in_array($rtype, self::PHN_ONLY, true)
+            && !\App\Services\OfficialServiceRecords::isOfficial($rtype, (int) $rec->id, (int) $rec->calendar_year)) {
+            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException)
+                ->setModel(get_class($rec), $record);
+        }
         return response()->json(['data' => $rec->load('member')]);
     }
     public function update(Request $request, string $record) {
