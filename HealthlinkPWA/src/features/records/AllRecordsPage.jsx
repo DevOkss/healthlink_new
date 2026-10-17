@@ -23,7 +23,7 @@ const TYPES = [
   { value: 'deworming', label: 'Deworming' },
   { value: 'vitamin_a', label: 'Vitamin A' },
   { value: 'family_planning', label: 'Family Planning' },
-  { value: 'wra', label: 'WRA (women 15–49)' },
+  { value: 'wra', label: 'WRA (women 10–49)' },
 ]
 const typeBadge = (t) => ({ household: 'teal', wra: 'amber', deworming: 'blue', vitamin_a: 'violet', family_planning: 'green' }[t] || 'slate')
 const typeLabel = (t) => TYPES.find((x) => x.value === t)?.label || t
@@ -361,7 +361,7 @@ export function AllRecordsPage() {
         <StatCard label="Deworming" value={counts.deworming ?? '—'} tint="bg-sky-50 text-sky-700" />
         <StatCard label="Vitamin A" value={counts.vitamin_a ?? '—'} tint="bg-violet-50 text-violet-700" />
         <StatCard label="Family Planning" value={counts.family_planning ?? '—'} tint="bg-green-50 text-green-700" />
-        <StatCard label="WRA (15–49)" value={counts.wra ?? '—'} tint="bg-amber-50 text-amber-700" />
+        <StatCard label="WRA (10–49)" value={counts.wra ?? '—'} tint="bg-amber-50 text-amber-700" />
       </div>
 
       {chips.length > 0 && (

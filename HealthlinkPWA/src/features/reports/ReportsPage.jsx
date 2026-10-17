@@ -30,7 +30,7 @@ const FILTERS_FOR = {
 const DESC = {
   household: 'Per household head, with member totals and each sanitation feature marked with or without.',
   family_planning: 'One row per woman on the family-planning programme, with her husband’s details.',
-  wra: 'Women aged 15–49, with family-planning status and pregnancy.',
+  wra: 'Women aged 10–49, with family-planning status and pregnancy.',
   masterlist: 'Every officially recorded household member, with PhilHealth, status and 4Ps.',
   deworming_vitamin_a: 'Deworming and Vitamin A services given, by member.',
 }

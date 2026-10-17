@@ -7,7 +7,8 @@ import { DataTable } from '../../components/tables/DataTable'
 import { ExportButton } from '../../components/reports/ExportButton'
 import { inputCls } from '../../lib/form'
 
-// Women of Reproductive Age (15–49): the family-planning target population.
+// Women of Reproductive Age (10–49). Family planning keeps its 15+ gate,
+// so the 10–14 band is WRA but not FP-eligible.
 // Official PHN-received records by default, working list via toggle.
 export function WraPage() {
   const [barangayId, setBarangayId] = useState('')
@@ -32,13 +33,14 @@ export function WraPage() {
     <div>
       <PageHeader
         title="WRA — Women of Reproductive Age"
-        subtitle="Women aged 15–49: the family-planning target population."
+        subtitle="Women aged 10–49. Family planning is for ages 15 and up."
         icon={Venus}
         crumbs="Home / WRA"
         actions={<ExportButton report="wra" params={{ calendar_year: new Date().getFullYear() }} label="Export" />}
       />
-      <div className="grid gap-6 sm:grid-cols-3">
-        <StatCard label="Total WRA (15–49)" value={summary.total ?? '—'} tint="bg-lightprimary text-primary" />
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Total WRA (10–49)" value={summary.total ?? '—'} tint="bg-lightprimary text-primary" />
+        <StatCard label="Ages 10–14" value={summary.age_10_14 ?? '—'} tint="bg-amber-50 text-amber-700" />
         <StatCard label="Ages 15–19" value={summary.age_15_19 ?? '—'} tint="bg-lightsecondary text-sky-700" />
         <StatCard label="Ages 20–49" value={summary.age_20_49 ?? '—'} tint="bg-violet-50 text-violet-700" />
       </div>

@@ -208,8 +208,10 @@ class RecordsController extends Controller {
         return array_map(fn($r) => \App\Services\RecordPresenter::row($type, $r), $q->get()->all());
     }
 
-    // Women of Reproductive Age (15–49) — the family-planning cohort (§8).
-    // Derived from officially received members, never a separate database.
+    // Women of Reproductive Age (10–49) — the widened cohort (§8); family
+    // planning keeps its own 15+ gate, so a 10–14 member is WRA but not
+    // FP-eligible. Derived from officially received members, never a separate
+    // database.
     private function buildWra(array $received, $user, string $slug, Request $request): array {
         $memberIds = $received['member'] ?? [];
         if (!empty($received['household'])) {
@@ -219,17 +221,19 @@ class RecordsController extends Controller {
         if (empty($memberIds)) return [];
         $f = $this->filters($user, $slug, $request);
 
-        // 15–49 means born AFTER now-50y and BEFORE now-15y. Evaluated against
-        // birth_date rather than a stored age so the range stays correct as
-        // time passes and members age in and out of the cohort.
-        $cutoffOlder = now()->subYears(50)->toDateString();
-        $cutoffYounger = now()->subYears(15)->toDateString();
+        // The canonical WRA window (contracts/wra.yaml → x-wra-window-rule):
+        // age 10–49, so birth_date <= now-10y (in on her 10th birthday) and
+        // birth_date > now-50y (out on her 50th birthday). Evaluated against
+        // birth_date, never a stored age, so the range stays correct as time
+        // passes and members age in and out of the cohort.
+        $upper = now()->subYears(10)->toDateString();
+        $lower = now()->subYears(50)->toDateString();
         $q = Member::with(['household.family.barangay', 'household.members'])
             ->whereIn('id', $memberIds)
             ->where('sex', 'Female')
             ->whereNotNull('birth_date')
-            ->whereDate('birth_date', '>', $cutoffOlder)
-            ->whereDate('birth_date', '<', $cutoffYounger)
+            ->whereDate('birth_date', '<=', $upper)
+            ->whereDate('birth_date', '>', $lower)
             ->when($f['from'], fn($w) => $w->whereDate('created_at', '>=', $f['from']))
             ->when($f['to'], fn($w) => $w->whereDate('created_at', '<=', $f['to']))
             ->when($f['barangayIds'], fn($w) => $w->whereHas('household.family', fn($x) => $x->whereIn('barangay_id', $f['barangayIds'])))

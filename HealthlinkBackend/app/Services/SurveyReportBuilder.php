@@ -187,14 +187,17 @@ class SurveyReportBuilder {
         $memberIds = array_values(array_unique($memberIds));
         if (empty($memberIds)) return ['columns' => $this->wraColumns(), 'rows' => [], 'meta' => $this->meta($f)];
 
-        $older = now()->subYears(50)->toDateString();
-        $younger = now()->subYears(15)->toDateString();
+        // The canonical WRA window (contracts/wra.yaml → x-wra-window-rule):
+        // age 10–49, so birth_date <= now-10y (in on her 10th birthday) and
+        // birth_date > now-50y (out on her 50th birthday).
+        $upper = now()->subYears(10)->toDateString();
+        $lower = now()->subYears(50)->toDateString();
         $q = Member::with(['household.family.barangay'])
             ->whereIn('id', $memberIds)
             ->where('sex', 'Female')
             ->whereNotNull('birth_date')
-            ->whereDate('birth_date', '>', $older)
-            ->whereDate('birth_date', '<', $younger);
+            ->whereDate('birth_date', '<=', $upper)
+            ->whereDate('birth_date', '>', $lower);
 
         // Family-planning status comes from the received FP record for the year.
         $fpByMember = [];
@@ -205,7 +208,9 @@ class SurveyReportBuilder {
         }
 
         $n = 0;
-        $rows = $this->applyMemberScope($q, $f, 'household.family')->get()->map(function ($m) use ($fpByMember, &$n) {
+        // The WRA query root already is Member, so `search` matches at the root
+        // (no whereHas on a relation this model does not have).
+        $rows = $this->applyMemberScope($q, $f, 'household.family', null)->get()->map(function ($m) use ($fpByMember, &$n) {
             $fp = $fpByMember[$m->id] ?? null;
             $status = 'Non-user';
             if ($fp?->status === 'User') {
@@ -332,15 +337,22 @@ class SurveyReportBuilder {
     }
 
     // Applies barangay / purok / cluster filters to a member-scoped query.
-    private function applyMemberScope($q, array $f, string $familyPath = 'member.household.family') {
+    // $memberPath is the relation path from the query root to the member:
+    // service-record reports pass the default 'member', while the WRA report's
+    // query root already is Member and passes null so the name match applies
+    // directly instead of through a relation that does not exist there.
+    private function applyMemberScope($q, array $f, string $familyPath = 'member.household.family', ?string $memberPath = 'member') {
         $ids = $this->scope->allowedBarangayIds($f);
         return $q
             ->when(is_array($ids), fn($x) => $ids ? $x->whereHas($familyPath, fn($y) => $y->whereIn('barangay_id', $ids)) : $x->whereRaw('1=0'))
             ->when($f['purok'], fn($x) => $x->whereHas($familyPath, fn($y) => $y->where('purok', $f['purok'])))
             ->when($f['bhw_user_id'], fn($x) => $x->whereHas($familyPath, fn($y) => $y->where('created_by', $f['bhw_user_id'])))
-            ->when($f['search'], fn($x) => $x->whereHas('member', fn($y) => $y
-                ->where('first_name', 'like', "%{$f['search']}%")
-                ->orWhere('last_name', 'like', "%{$f['search']}%")));
+            ->when($f['search'], function ($x) use ($f, $memberPath) {
+                $name = fn($y) => $y
+                    ->where('first_name', 'like', "%{$f['search']}%")
+                    ->orWhere('last_name', 'like', "%{$f['search']}%");
+                return $memberPath ? $x->whereHas($memberPath, $name) : $x->where($name);
+            });
     }
 
     private function meta(array $f): array {
