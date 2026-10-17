@@ -91,12 +91,14 @@ class RecordsController extends Controller {
             default => 'member.household.family',
         };
 
+        // The assignment clauses are unconditional, so an empty assignment
+        // matches nothing rather than everything (ReportScope.php:105-106).
         if (in_array($slug, ['bhw', 'bhw-head'], true)) {
             $b = \App\Services\ScopeService::userBarangayIds($user);
-            if (!empty($b)) $q->whereHas($toFamily, fn($x) => $x->whereIn('barangay_id', $b));
+            $q->whereHas($toFamily, fn($x) => $x->whereIn('barangay_id', $b));
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $c = \App\Services\ScopeService::userClusterIds($user);
-            if (!empty($c)) $q->whereHas($toFamily, fn($x) => $x->whereIn('cluster_id', $c));
+            $q->whereHas($toFamily, fn($x) => $x->whereIn('cluster_id', $c));
         }
         // Explicit filters narrow further but never widen.
         if ($f['barangayIds']) $q->whereHas($toFamily, fn($x) => $x->whereIn('barangay_id', $f['barangayIds']));
@@ -130,12 +132,14 @@ class RecordsController extends Controller {
     private function receivedInScope($user, string $slug, $calendarYear): array {
         $q = Submission::where('status', 'received');
         if ($calendarYear) $q->where('calendar_year', $calendarYear);
+        // The assignment clauses are unconditional, so an empty assignment
+        // matches nothing rather than everything (ReportScope.php:105-106).
         if (in_array($slug, ['bhw', 'bhw-head'], true)) {
             $b = \App\Services\ScopeService::userBarangayIds($user);
-            if (!empty($b)) $q->whereIn('barangay_id', $b);
+            $q->whereIn('barangay_id', $b);
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $c = \App\Services\ScopeService::userClusterIds($user);
-            if (!empty($c)) $q->whereIn('cluster_id', $c);
+            $q->whereIn('cluster_id', $c);
         }
         $map = [];
         foreach ($q->with('items')->get() as $s) {
