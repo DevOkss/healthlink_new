@@ -47,6 +47,29 @@ class ServiceRecordController extends Controller {
             $q->where('round', $round);
         }
 
+        // ?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD — inclusive bounds on
+        // date_given, the dose date. It is the only date column on a dose row
+        // and the date every surface already treats as the record's date: the
+        // list displays it, the report prints it as "Date Given", and round is
+        // derived from it above. Gated to deworming and Vitamin A exactly like
+        // the round filter: family planning has no date_given column, so both
+        // parameters are accepted and silently ignored there — the documented
+        // round rule — rather than rejected or applied to a table that cannot
+        // answer them.
+        //
+        // Unlike the round filter, a malformed date or a reversed range is a
+        // 422 rather than a silent no-match: this is the official
+        // received-records browser, where an empty page must mean "no doses in
+        // this range", never "the dates did not parse".
+        if (in_array($rtype, self::PHN_ONLY, true)) {
+            $dates = $request->validate([
+                'date_from' => 'nullable|date',
+                'date_to' => 'nullable|date|after_or_equal:date_from',
+            ]);
+            $q->when($dates['date_from'] ?? null, fn($w) => $w->whereDate('date_given', '>=', $dates['date_from']))
+                ->when($dates['date_to'] ?? null, fn($w) => $w->whereDate('date_given', '<=', $dates['date_to']));
+        }
+
         // The read gate. A Deworming or Vitamin A record is visible only once the
         // submission carrying it has been received by the PHN, and this is
         // unconditional: the same set for every role, with no query parameter,

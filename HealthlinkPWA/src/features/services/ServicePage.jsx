@@ -77,10 +77,17 @@ export function ServicePage({ type, icon: Icon }) {
 // only appears for the two semiannual services.
 const isSemiannual = type === 'deworming' || type === 'vitamin_a'
 const [round, setRound] = useState('')
+// Dose-date range (date_given) for the two semiannual services. Either bound
+// alone is legal; the backend treats both as inclusive.
+const [dateFrom, setDateFrom] = useState('')
+const [dateTo, setDateTo] = useState('')
 
-const baseParams = { type, calendar_year: year || undefined, per_page: 100, ...(round ? { round } : {}) }
+// The dates ride in the query keys below as well as in the request: changing
+// only a date must start a new fetch, not serve the previous dates' cache. An
+// empty bound is omitted rather than sent as '' — the round param's pattern.
+const baseParams = { type, calendar_year: year || undefined, per_page: 100, ...(round ? { round } : {}), ...(dateFrom ? { date_from: dateFrom } : {}), ...(dateTo ? { date_to: dateTo } : {}) }
 const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError: subError, refetch: refetchSub } = useQuery({
-    queryKey: ['service-official', type, year, round],
+    queryKey: ['service-official', type, year, round, dateFrom, dateTo],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, official: 1 } })).data.data,
     enabled: tab === 'submitted',
   })
@@ -88,7 +95,7 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
   // request is never issued for the two PHN-only types (whose submittable set
   // is empty server-side anyway).
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
-    queryKey: ['service-ready', type, year, round],
+    queryKey: ['service-ready', type, year, round, dateFrom, dateTo],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, submittable: 1 } })).data.data,
     enabled: !phnReceivedOnly && tab === 'ready',
   })
@@ -197,6 +204,32 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
             <option value="1">1st Round</option>
             <option value="2">2nd Round</option>
           </select>
+        )}
+        {isSemiannual && (
+          <>
+            <label className="flex items-center gap-1.5 text-bodytext">
+              <span>From</span>
+              <input
+                className={inputCls}
+                style={{ maxWidth: 160 }}
+                type="date"
+                value={dateFrom}
+                max={dateTo || undefined}
+                onChange={(e) => setDateFrom(e.target.value)}
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-bodytext">
+              <span>To</span>
+              <input
+                className={inputCls}
+                style={{ maxWidth: 160 }}
+                type="date"
+                value={dateTo}
+                min={dateFrom || undefined}
+                onChange={(e) => setDateTo(e.target.value)}
+              />
+            </label>
+          </>
         )}
       </div></Card>
 
