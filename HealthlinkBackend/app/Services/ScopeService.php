@@ -24,8 +24,8 @@ class ScopeService {
         $slug = $user->role?->slug;
         if (in_array($slug, ['admin', 'phn'], true)) return true;
         if (in_array($slug, ['bhw-head'], true)) {
-            // BHW Head: any barangay they manage (for MVP: any barangay in their clusters? simplify: assigned barangays)
-            return in_array($barangayId, self::userBarangayIds($user), true) || empty(self::userBarangayIds($user));
+            // BHW Head: any barangay they manage. Unassigned => none, fail closed.
+            return in_array($barangayId, self::userBarangayIds($user), true);
         }
         if (in_array($slug, ['bhw'], true)) {
             $rows = $user->barangays()->where('barangays.id', $barangayId)->get();
@@ -41,7 +41,7 @@ class ScopeService {
             $clusterIds = self::userClusterIds($user);
             $barangay = \App\Models\Barangay::find($barangayId);
             if (!$barangay) return false;
-            if (empty($clusterIds)) return true; // fallback for seeded admins
+            if (empty($clusterIds)) return false; // unassigned: fail closed, never city-wide
             return in_array($barangay->cluster_id, $clusterIds, true);
         }
         return false;

@@ -127,11 +127,29 @@ private function resolveRound(array $data): int
 public function store(Request $request) {
         $type = $request->get('type', $request->record_type ?? 'deworming');
 
+        // R7 channel closure (phase E5B; contracts/service-records.yaml
+        // createServiceRecord): manual Deworming / Vitamin A dose entry is
+        // refused for EVERY actor, admin included — the channel, not one role,
+        // is what the user's directive closed. Checked immediately after type
+        // resolution and before member resolution, so a refused request touches
+        // no member data: never the member 404, never the scope 403, never an
+        // eligibility or validation 422, never a duplicate 409/422. Family
+        // planning is type-scoped out of this branch and keeps its shipped
+        // semantics below, byte for byte.
+        if (in_array($type, self::PHN_ONLY, true)) {
+            return response()->json([
+                'message' => 'Deworming and Vitamin A records are no longer entered manually. This channel is closed for every role.',
+                'code' => 'collection_closed',
+            ], 403);
+        }
+
         // The field collection channel is closed to BHW for these two types.
         // Checked before anything else so a BHW gets one unambiguous answer and
         // is never told whether a member was eligible — the channel is closed,
-        // not advisory. Back-office entry by every other role is untouched, which
-        // is what keeps the PHN's annual data and the carry-forward path working.
+        // not advisory. Subsumed by the R7 closure above since E5B: unreachable
+        // for the D/V types (every role is refused earlier) and never fired for
+        // family planning; kept in place so the shipped error shape stays
+        // declared for the FP path's audit trail.
         if (in_array($type, self::PHN_ONLY, true) && $request->user()->role?->slug === 'bhw') {
             return response()->json([
                 'message' => 'Deworming and Vitamin A are no longer collected in the field. Your PHN enters them, and they appear here once received.',
@@ -140,6 +158,19 @@ public function store(Request $request) {
         }
 
         $member = Member::findOrFail($request->member_id);
+        $household = $member->household()->with('family')->first();
+        $barangayId = $household->family->barangay_id;
+        $clusterId = $household->family->cluster_id;
+        // The store path is scoped like every other write: the actor must match
+        // the member's family barangay (and purok, for BHW) or the request is
+        // refused. Checked before the eligibility, validation and duplicate
+        // blocks below so a refused actor learns nothing about the member -
+        // neither age eligibility nor dose history - and gets the same 403 for
+        // an eligible, a malformed or a would-be-duplicate payload alike.
+        // Unassigned unit-scoped roles match no unit and fail closed.
+        if (!\App\Services\ScopeService::canAccessBarangay($request->user(), $household->family->barangay_id, $household->family->purok)) {
+            return response()->json(['message' => 'Forbidden for this barangay/purok'], 403);
+        }
         if ($type === 'deworming' && !$member->isDewormingEligible()) {
             return response()->json(['message' => 'Member not eligible for deworming (1-19 years old)'], 422);
         }
@@ -149,9 +180,6 @@ public function store(Request $request) {
         if ($type === 'family_planning' && !$member->isFamilyPlanningEligible()) {
             return response()->json(['message' => 'Member not eligible for family planning (women 15+)'], 422);
         }
-        $household = $member->household()->with('family')->first();
-        $barangayId = $household->family->barangay_id;
-        $clusterId = $household->family->cluster_id;
         $base = ['member_id' => $member->id, 'barangay_id' => $barangayId, 'cluster_id' => $clusterId, 'created_by' => $request->user()->id];
         if ($type === 'deworming') {
             $data = $request->validate(['member_id' => 'required|exists:members,id', 'date_given' => 'required|date', 'deworming_type' => 'required|string', 'quantity' => 'required|string', 'remarks' => 'nullable|string', 'calendar_year' => 'required|integer', 'round' => 'nullable|integer|min:1|max:2']);

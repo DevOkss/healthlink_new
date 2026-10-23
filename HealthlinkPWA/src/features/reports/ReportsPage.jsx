@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { FileText, Download, FileSpreadsheet } from 'lucide-react'
 import api from '../../services/api'
+import { useAuth } from '../../services/auth'
 import { PageHeader, Button, Badge, Spinner, Updating, StatCard } from '../../components/ui/ui'
 import { DataTable } from '../../components/tables/DataTable'
 import { downloadReport } from '../../lib/downloadReport'
@@ -9,6 +10,7 @@ import { useToast } from '../../components/ui/Toaster'
 import { MultiSelect } from '../../components/ui/MultiSelect'
 import { FilterDrawer, FilterField } from '../../components/ui/FilterDrawer'
 import { inputCls } from '../../lib/form'
+import { roleSlug } from '../../lib/role'
 
 // Survey reports (§17). Every one is built from officially received records
 // and clipped server-side to the caller's scope, so the filters here only ever
@@ -38,6 +40,7 @@ const yearOptions = [1, 0, -1, -2].map((n) => new Date().getFullYear() + n)
 
 export function ReportsPage() {
   const toast = useToast()
+  const { user } = useAuth()
   const [f, setF] = useState(BLANK)
   const [drawer, setDrawer] = useState(false)
   const set = (patch) => setF((v) => ({ ...v, ...patch }))
@@ -47,9 +50,15 @@ export function ReportsPage() {
     queryFn: async () => (await api.get('/reports/surveys')).data.data,
   })
   const { data: barangays } = useQuery({ queryKey: ['barangays'], queryFn: async () => (await api.get('/barangays')).data.data })
+  // Only the head roles may ask for the BHW filter list: GET /users is
+  // role-gated server-side (bhw-head/rhm-head/admin), so a rhm/phn page load
+  // would otherwise draw a guaranteed 403 pair (N8). Their reports keep the
+  // built-in "All BHWs" option. Admin never reaches this page (no nav link),
+  // so it is not in the allow list.
   const { data: bhws } = useQuery({
     queryKey: ['users-bhw'],
     queryFn: async () => (await api.get('/users', { params: { role: 'bhw', per_page: 200 } })).data.data,
+    enabled: ['bhw-head', 'rhm-head'].includes(roleSlug(user)),
   })
 
   const active = FILTERS_FOR[f.report] || []

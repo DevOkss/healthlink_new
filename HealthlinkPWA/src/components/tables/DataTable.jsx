@@ -43,7 +43,7 @@ export function DataTable({ columns, rows, loading, emptyTitle, error, onRetry, 
         <thead>
           <tr className="border-b border-ld text-left">
             {columns.map((c) => (
-              <th key={c.key} className="px-4 py-3 text-xs font-medium uppercase tracking-wide text-bodytext">{c.label}</th>
+              <th key={c.key} scope="col" className="px-4 py-3 text-xs font-medium uppercase tracking-wide text-bodytext">{c.label}</th>
             ))}
           </tr>
         </thead>

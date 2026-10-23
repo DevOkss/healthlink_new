@@ -37,7 +37,7 @@ class OrgController extends Controller {
     // Moving a barangay out of another cluster is a transfer — the UI confirms first.
     public function setClusterBarangays(Request $request, Cluster $cluster) {
         $data = $request->validate([
-            'barangay_ids' => 'required|array',
+            'barangay_ids' => 'present|array',
             'barangay_ids.*' => 'exists:barangays,id',
         ]);
         $ids = array_values(array_unique($data['barangay_ids']));

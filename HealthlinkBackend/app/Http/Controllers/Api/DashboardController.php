@@ -37,7 +37,10 @@ class DashboardController extends Controller {
         if ($slug === 'bhw') {
             $barangayIds = ScopeService::userBarangayIds($user);
             $puroks = ScopeService::userPuroks($user);
-            $famQ = Family::where('calendar_year', $year)->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds));
+            $famQ = Family::where('calendar_year', $year)
+                // A6 (ledger 11): an unassigned unit-scoped caller's aggregates
+                // scope to the empty set - zero counts, never city-wide.
+                ->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds), fn($w) => $w->whereRaw('1 = 0'));
             $famIds = (clone $famQ)->pluck('id');
             $mySubs = Submission::where('submitted_by', $user->id)->where('calendar_year', $year);
             $byStatus = (clone $mySubs)->selectRaw('status, COUNT(*) c')->groupBy('status')->pluck('c', 'status');
@@ -59,9 +62,9 @@ class DashboardController extends Controller {
             // BHW Head sees its own barangay only (data visibility and management alike).
             $barangayIds = ScopeService::userBarangayIds($user);
             $bhws = User::with(['barangays'])->whereHas('role', fn($w) => $w->where('slug', 'bhw'))
-                ->when(!empty($barangayIds), fn($w) => $w->whereHas('barangays', fn($x) => $x->whereIn('barangays.id', $barangayIds)))->get();
+                ->when(!empty($barangayIds), fn($w) => $w->whereHas('barangays', fn($x) => $x->whereIn('barangays.id', $barangayIds)), fn($w) => $w->whereRaw('1 = 0'))->get();
             $subQ = Submission::where('calendar_year', $year)
-                ->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds));
+                ->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds), fn($w) => $w->whereRaw('1 = 0'));
             $byStatus = (clone $subQ)->selectRaw('status, COUNT(*) c')->groupBy('status')->pluck('c', 'status');
             $barangayStats = Barangay::whereIn('id', $barangayIds)->withCount([
                 'families as families_count' => fn($w) => $w->where('calendar_year', $year),
@@ -79,9 +82,9 @@ class DashboardController extends Controller {
         if (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $clusterIds = ScopeService::userClusterIds($user);
             $subQ = Submission::where('calendar_year', $year)
-                ->when(!empty($clusterIds), fn($w) => $w->whereIn('cluster_id', $clusterIds));
+                ->when(!empty($clusterIds), fn($w) => $w->whereIn('cluster_id', $clusterIds), fn($w) => $w->whereRaw('1 = 0'));
             $byStatus = (clone $subQ)->selectRaw('status, COUNT(*) c')->groupBy('status')->pluck('c', 'status');
-            $clusterStats = Cluster::when(!empty($clusterIds), fn($w) => $w->whereIn('id', $clusterIds))
+            $clusterStats = Cluster::when(!empty($clusterIds), fn($w) => $w->whereIn('id', $clusterIds), fn($w) => $w->whereRaw('1 = 0'))
                 ->withCount('barangays')->get();
             $payload = [
                 'pendingHeadSubmissions' => ($byStatus['submitted'] ?? 0) + ($byStatus['approved'] ?? 0),
@@ -91,7 +94,7 @@ class DashboardController extends Controller {
             ];
             if ($slug === 'rhm-head') {
                 $payload['rhmMembers'] = User::with('clusters')->whereHas('role', fn($w) => $w->where('slug', 'rhm'))
-                    ->when(!empty($clusterIds), fn($w) => $w->whereHas('clusters', fn($x) => $x->whereIn('clusters.id', $clusterIds)))->get();
+                    ->when(!empty($clusterIds), fn($w) => $w->whereHas('clusters', fn($x) => $x->whereIn('clusters.id', $clusterIds)), fn($w) => $w->whereRaw('1 = 0'))->get();
             }
             return response()->json(['data' => $base + $payload]);
         }

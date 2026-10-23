@@ -9,6 +9,7 @@ import { OfflinePage } from '../features/offline/OfflinePage'
 import { SubmissionsPage } from '../features/submissions/WorkflowPages'
 import { WraPage } from '../features/wra/WraPage'
 import { AllRecordsPage } from '../features/records/AllRecordsPage'
+import { EligibilityPage } from '../features/eligibility/EligibilityPage'
 import { AnalyticsPage } from '../features/analytics/InfoPages'
 import { ReportsPage as SurveyReportsPage } from '../features/reports/ReportsPage'
 import { ServicePage } from '../features/services/ServicePage'
@@ -46,6 +47,7 @@ export function Router() {
         <Route path="/submissions" element={<RoleRoute nav="submissions" element={<SubmissionsPage />} />} />
         <Route path="/wra" element={<RoleRoute nav="wra" element={<WraPage />} />} />
         <Route path="/records" element={<RoleRoute nav="records" element={<AllRecordsPage />} />} />
+        <Route path="/eligibility" element={<RoleRoute nav="eligibility" element={<EligibilityPage />} />} />
         <Route path="/analytics" element={<RoleRoute nav="analytics" element={<AnalyticsPage />} />} />
         <Route path="/reports" element={<RoleRoute nav="reports" element={<SurveyReportsPage />} />} />
       </Route>

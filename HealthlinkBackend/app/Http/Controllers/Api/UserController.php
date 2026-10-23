@@ -53,7 +53,7 @@ class UserController extends Controller {
             if ($roleSlug !== 'bhw') return response()->json(['message' => 'BHW Head may only create BHW accounts.'], 403);
             if (empty($data['barangay_id'])) return response()->json(['message' => 'barangay_id is required to create a BHW.'], 422);
             $ownBarangays = ScopeService::userBarangayIds($actor);
-            if (!empty($ownBarangays) && !in_array((int) $data['barangay_id'], $ownBarangays, true)) {
+            if (empty($ownBarangays) || !in_array((int) $data['barangay_id'], $ownBarangays, true)) {
                 return response()->json(['message' => 'BHW Head may only create BHWs within own barangay.'], 403);
             }
             if (empty($data['purok'])) return response()->json(['message' => 'purok is required to create a BHW.'], 422);
@@ -62,7 +62,7 @@ class UserController extends Controller {
             if ($roleSlug !== 'rhm') return response()->json(['message' => 'RHM Head may only create RHM accounts.'], 403);
             if (empty($data['cluster_id'])) return response()->json(['message' => 'cluster_id is required to create an RHM.'], 422);
             $ownClusters = ScopeService::userClusterIds($actor);
-            if (!empty($ownClusters) && !in_array((int) $data['cluster_id'], $ownClusters, true)) {
+            if (empty($ownClusters) || !in_array((int) $data['cluster_id'], $ownClusters, true)) {
                 return response()->json(['message' => 'RHM Head may only create RHMs within own cluster.'], 403);
             }
         }
@@ -108,7 +108,7 @@ class UserController extends Controller {
         if ($actorSlug === 'bhw-head' && $targetSlug === 'bhw') {
             $own = ScopeService::userBarangayIds($actor);
             $their = $target->barangays->pluck('id')->toArray();
-            if (empty($own) || !empty(array_intersect($own, $their))) {
+            if (!empty($own) && !empty(array_intersect($own, $their))) {
                 return null;
             }
             return response()->json(['message' => 'BHW Head may only manage BHWs within its own barangay.'], 403);
@@ -129,14 +129,10 @@ class UserController extends Controller {
         if (isset($data['is_active']) && !$data['is_active'] && $user->id === $request->user()->id) {
             return response()->json(['message' => 'You cannot deactivate your own account.'], 403);
         }
-        if (isset($data['name'])) $user->name = $data['name'];
-        if (isset($data['username'])) $user->username = $data['username'];
-        if (isset($data['is_active'])) $user->is_active = $data['is_active'];
-        $user->save();
-        // R1-R4 (contracts/users.yaml): a carried barangay_id key replaces the
-        // assignment set. Authority first, then target role, then replace-or-noop.
+        // R1-R4 (contracts/users.yaml). R2/R3 run before any scalar write so a
+        // denied mixed request persists nothing (ledger 19).
         if ($request->exists('barangay_id')) {
-            // R2 (admin-only): refuse before any pivot write.
+            // R2 (admin-only): refuse before any write, scalar or pivot.
             $actorSlug = $request->user()->loadMissing('role')->role?->slug;
             if ($actorSlug !== 'admin') {
                 return response()->json(['message' => 'Only admins may change barangay assignments.'], 403);
@@ -146,11 +142,15 @@ class UserController extends Controller {
             if (!in_array($targetSlug, ['bhw', 'bhw-head'], true)) {
                 return response()->json(['message' => 'Only BHW and BHW Head accounts carry a barangay assignment.', 'errors' => ['barangay_id' => ['Only BHW and BHW Head accounts carry a barangay assignment.']]], 422);
             }
-            // R1 (replace): non-empty value swaps the whole set to one row.
-            // R4 (explicit-empty): null/empty leaves assignments unchanged.
-            if (!empty($data['barangay_id'])) {
-                $user->barangays()->sync([$data['barangay_id'] => ['purok' => $data['purok'] ?? null]]);
-            }
+        }
+        if (isset($data['name'])) $user->name = $data['name'];
+        if (isset($data['username'])) $user->username = $data['username'];
+        if (isset($data['is_active'])) $user->is_active = $data['is_active'];
+        $user->save();
+        // R1 (replace): non-empty value swaps the whole set to one row.
+        // R4 (explicit-empty): null/empty leaves assignments unchanged.
+        if ($request->exists('barangay_id') && !empty($data['barangay_id'])) {
+            $user->barangays()->sync([$data['barangay_id'] => ['purok' => $data['purok'] ?? null]]);
         }
         if (!empty($data['cluster_id'])) $user->clusters()->syncWithoutDetaching([$data['cluster_id']]);
         return response()->json(['data' => $user->load(['role','barangays','clusters'])]);

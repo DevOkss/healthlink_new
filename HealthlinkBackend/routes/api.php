@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\DashboardController;
+use App\Http\Controllers\Api\EligibilityController;
 use App\Http\Controllers\Api\FamilyController;
 use App\Http\Controllers\Api\ForkController;
 use App\Http\Controllers\Api\HouseholdController;
@@ -69,6 +70,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/records/{type}/{id}', [RecordsController::class, 'show']);
     Route::get('/masterlist', [MasterlistController::class, 'index']);
     Route::get('/wra', [WraController::class, 'index']);
+    // D/V eligibility lists (§22 step 7; contracts/eligibility.yaml)
+    Route::get('/eligibility', [EligibilityController::class, 'index']);
     Route::get('/analytics/summary', [AnalyticsController::class, 'summary']);
     Route::get('/reports/excel', [ReportController::class, 'legacyExcel']);
     Route::get('/reports/pdf', [ReportController::class, 'legacyPdf']);

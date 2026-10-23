@@ -22,10 +22,15 @@ class HouseholdController extends Controller {
         // §13: BHWs see households of their assigned barangays; RHMs of their cluster
         if (in_array($slug, ['bhw', 'bhw-head'], true)) {
             $ids = \App\Services\ScopeService::userBarangayIds($user);
-            if (!empty($ids)) $q->whereHas('family', fn($w) => $w->whereIn('barangay_id', $ids));
+            // A6 (ledger 7): an unassigned unit-scoped caller gets a clean
+            // empty page - never the city-wide household list, and the
+            // ?official=1 id-list below can only narrow, never widen.
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereHas('family', fn($w) => $w->whereIn('barangay_id', $ids));
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $ids = \App\Services\ScopeService::userClusterIds($user);
-            if (!empty($ids)) $q->whereHas('family', fn($w) => $w->whereIn('cluster_id', $ids));
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereHas('family', fn($w) => $w->whereIn('cluster_id', $ids));
         }
         // ?official=1 — only households in PHN-received submissions (Tab 1).
         if ($request->boolean('official')) {

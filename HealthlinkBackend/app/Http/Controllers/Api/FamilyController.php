@@ -18,11 +18,18 @@ class FamilyController extends Controller {
                 ->where('household_no', 'like', "%{$request->household}%")
                 ->orWhere('household_name', 'like', "%{$request->household}%")))
             ->orderByDesc('id');
-        // Scope BHW to assigned barangays
+        // §13: BHWs are scoped to assigned barangays, RHMs to their cluster
+        // (the RHM branch is new - ledger 8). An unassigned unit-scoped
+        // caller gets a clean empty page, never city-wide rows.
         $user = $request->user()->load('role');
         if (in_array($user->role->slug, ['bhw', 'bhw-head'], true)) {
             $ids = ScopeService::userBarangayIds($user);
-            if (!empty($ids)) $q->whereIn('barangay_id', $ids);
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereIn('barangay_id', $ids);
+        } elseif (in_array($user->role->slug, ['rhm', 'rhm-head'], true)) {
+            $ids = ScopeService::userClusterIds($user);
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereIn('cluster_id', $ids);
         }
         return response()->json($q->paginate($request->integer('per_page', 15)));
     }

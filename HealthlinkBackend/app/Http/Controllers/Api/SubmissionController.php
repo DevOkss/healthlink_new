@@ -65,10 +65,14 @@ class SubmissionController extends Controller {
             $q->where('submitted_by', $user->id);
         } elseif ($slug === 'bhw-head') {
             $ids = \App\Services\ScopeService::userBarangayIds($user);
-            if (!empty($ids)) $q->whereIn('barangay_id', $ids);
+            // A6 (ledger 5): an unassigned head has an empty scope and gets a
+            // clean empty page - never city-wide.
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereIn('barangay_id', $ids);
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $ids = \App\Services\ScopeService::userClusterIds($user);
-            if (!empty($ids)) $q->whereIn('cluster_id', $ids);
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereIn('cluster_id', $ids);
         }
         $paged = $q->paginate($request->integer('per_page', 15));
         $this->attachSummaries($paged->getCollection());
@@ -155,7 +159,20 @@ class SubmissionController extends Controller {
         }
         return $stale->count();
     }
-    public function show(Submission $submission) {
+    public function show(Request $request, Submission $submission) {
+        $user = $request->user()->load('role');
+        $slug = $user->role->slug;
+        // A6 (ledger 10): the detail read is role-scoped like the queue list -
+        // bhw sees own batches, heads/RHMs their unit, admin/phn everything.
+        // Runs before any load or hydration so a refused caller learns nothing.
+        $allowed = match ($slug) {
+            'admin', 'phn' => true,
+            'bhw' => $submission->submitted_by === $user->id,
+            'bhw-head' => in_array($submission->barangay_id, \App\Services\ScopeService::userBarangayIds($user), true),
+            'rhm', 'rhm-head' => in_array($submission->cluster_id, \App\Services\ScopeService::userClusterIds($user), true),
+            default => false,
+        };
+        if (!$allowed) return response()->json(['message' => 'You cannot access submissions outside your scope.'], 403);
         $submission->load(['items', 'actions.user', 'submitter']);
         // Reviewers need the actual record values, not just "type #id", so the
         // stored pairs are expanded into the same shape the All Records feed uses.

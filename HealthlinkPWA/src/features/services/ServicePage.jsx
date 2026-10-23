@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Send, Eye } from 'lucide-react'
 import api from '../../services/api'
 import { PageHeader, Button, Badge, Card, Spinner, Updating } from '../../components/ui/ui'
@@ -20,7 +21,10 @@ const memberCell = (r) => (
 
 const CONFIG = {
   deworming: {
-    title: 'Deworming', note: 'Eligible: 1–19 years old, every 6 months. Shows PHN-received records only.',
+    // R7 end-state (designs/dv-eligibility-lists.md §10): the D/V workflow
+    // starts at the eligibility list, so the note points there. The criteria
+    // sentence itself stays true and is unchanged.
+    title: 'Deworming', note: (<>Eligible: 1–19 years old, every 6 months. Shows PHN-received records only.{' '}<Link to="/eligibility" className="text-primary underline-offset-2 hover:underline">Who's eligible?</Link></>),
     typeLabel: 'deworming',
     columns: [
       { key: 'member', label: 'Member', render: memberCell },
@@ -29,7 +33,7 @@ const CONFIG = {
     ],
   },
   vitamin_a: {
-    title: 'Vitamin A', note: 'Eligible: 6–59 months old, every 6 months. Shows PHN-received records only.',
+    title: 'Vitamin A', note: (<>Eligible: 6–59 months old, every 6 months. Shows PHN-received records only.{' '}<Link to="/eligibility" className="text-primary underline-offset-2 hover:underline">Who's eligible?</Link></>),
     typeLabel: 'vitamin_a',
     columns: [
       { key: 'member', label: 'Child', render: memberCell },
@@ -50,14 +54,17 @@ const CONFIG = {
 }
 
 // Service records browser (BHW).
-// - Deworming and Vitamin A are entered by the PHN and shown here only once
-//   received: one read-only list, the same for every role, with no collection
-//   or submit path from this page.
-// - Family planning keeps its two-tab flow: Submitted = officially received
-//   by the PHN (read-only); Ready to Submit = synced records whose household
-//   data is official, submittable as batches. A record can only be submitted
-//   once its household is officially received. Collection (with eligibility
-//   checks) lives on Data Collection.
+// - Deworming and Vitamin A: manual dose entry is closed (R7) — the D/V
+//   workflow starts at the eligibility list (/eligibility), and doses are
+//   shown here only once received: one read-only list, the same for every
+//   role, with no collection or submit path from this page.
+// - Family planning keeps its two-tab flow: Submitted = the FP records the
+//   server returns for this account (read-only; official=1 is a documented
+//   no-op for FP, so rows may predate PHN receipt and carry no "Official"
+//   badge); Ready to Submit = synced records whose household data is official,
+//   submittable as batches. A record can only be submitted once its household
+//   is officially received. Collection (with eligibility checks) lives on
+//   Data Collection.
 export function ServicePage({ type, icon: Icon }) {
   const cfg = CONFIG[type]
   // PHN-only types read received data and nothing else; family planning is
@@ -85,11 +92,19 @@ const [dateTo, setDateTo] = useState('')
 // The dates ride in the query keys below as well as in the request: changing
 // only a date must start a new fetch, not serve the previous dates' cache. An
 // empty bound is omitted rather than sent as '' — the round param's pattern.
+// staleTime: 0 keeps both lists fresh on every (re)entry — including the
+// revert case: switching back to a previously-fetched key within the global
+// staleTime (providers.jsx:7, 30s) otherwise serves that key's cached list
+// with no refetch (N7). react-query's key-change fetch decision
+// (queryObserver.js shouldFetchOptionally) is gated on staleness and ignores
+// refetchOnMount, so the fix is a per-query staleTime; the global QueryClient
+// default is untouched.
 const baseParams = { type, calendar_year: year || undefined, per_page: 100, ...(round ? { round } : {}), ...(dateFrom ? { date_from: dateFrom } : {}), ...(dateTo ? { date_to: dateTo } : {}) }
-const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError: subError, refetch: refetchSub } = useQuery({
+const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: subError, refetch: refetchSub } = useQuery({
     queryKey: ['service-official', type, year, round, dateFrom, dateTo],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, official: 1 } })).data.data,
     enabled: tab === 'submitted',
+    staleTime: 0,
   })
   // Ready-to-submit exists only for family planning now: the ?submittable
   // request is never issued for the two PHN-only types (whose submittable set
@@ -98,6 +113,7 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
     queryKey: ['service-ready', type, year, round, dateFrom, dateTo],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, submittable: 1 } })).data.data,
     enabled: !phnReceivedOnly && tab === 'ready',
+    staleTime: 0,
   })
   // On-device queued rows stay visible on the Ready tab.
   const { data: localRows } = useQuery({ queryKey: ['local-service', type], queryFn: () => pendingPayloads(type === 'vitamin_a' ? 'vitaminA' : type === 'family_planning' ? 'familyPlanning' : 'deworming') })
@@ -236,7 +252,11 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
       {!phnReceivedOnly && (
         <div className="mt-3 flex gap-2">
           {[
-            { key: 'submitted', label: 'Submitted · Official' },
+            // This tab row only renders for family planning (the !phnReceivedOnly
+            // guard above): official=1 is a documented no-op for FP server-side,
+            // so the submitted list is not PHN-received-only — the label must
+            // not claim "Official" (N9).
+            { key: 'submitted', label: 'Submitted' },
             { key: 'ready', label: 'Ready to Submit' },
           ].map((t) => (
             <button
@@ -253,25 +273,49 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
 
       {tab === 'submitted' && (
         <div className="mt-3">
-          <DataTable
-            loading={subLoading} error={subError} onRetry={() => refetchSub()}
-            emptyTitle={`No PHN-received ${cfg.title.toLowerCase()} records yet. Records appear here once the PHN has received them.`}
-            columns={[
-              ...cfg.columns,
-              { key: 'official', label: '', render: () => <Badge tone="green">Official</Badge> },
-              {
-                key: 'view', label: '', render: (r) => (
-                  <button
-                    onClick={() => { setDetail({ ...r, official: true }); detailModal.openModal() }}
-                    className="flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:border-primary hover:text-primary"
-                  >
-                    <Eye size={13} /> View
-                  </button>
-                ),
-              },
-            ]}
-            rows={submitted || []}
-          />
+          {/* Same error-surface pattern as the ready tab below: when the query
+              has settled with an error, show it instead of the table. The
+              server's message (e.g. a 422 for a reversed date range) is the
+              actionable part; network failures keep the offline copy. */}
+          {!subLoading && subError && (
+            <div className="rounded-xl border border-ld bg-white p-10 text-center">
+              <p className="font-medium text-slate-800">Could not load records</p>
+              <p className="mx-auto mt-1 max-w-sm text-sm text-bodytext">
+                {subError?.response?.data?.message
+                  || (!navigator.onLine
+                    ? 'You appear to be offline. Reconnect and try again — anything you saved is queued on this device.'
+                    : 'The server could not be reached. Your queued records are safe on this device.')}
+              </p>
+              <Button size="sm" className="mx-auto mt-4" onClick={() => refetchSub()}>Try again</Button>
+            </div>
+          )}
+          {(subLoading || !subError) && (
+            <DataTable
+              loading={subLoading}
+              emptyTitle={phnReceivedOnly
+                ? `No PHN-received ${cfg.title.toLowerCase()} records yet. Records appear here once the PHN has received them.`
+                : `No ${cfg.title.toLowerCase()} records yet. Records are collected on the Data Collection page.`}
+              columns={[
+                ...cfg.columns,
+                // The "Official" badge is only honest for the PHN-only types:
+                // their rows are server-gated PHN-received. family_planning
+                // ignores official=1 server-side, so its rows may predate PHN
+                // receipt and must not carry the badge (A4 F-A4-3-H1).
+                ...(phnReceivedOnly ? [{ key: 'official', label: '', render: () => <Badge tone="green">Official</Badge> }] : []),
+                {
+                  key: 'view', label: '', render: (r) => (
+                    <button
+                      onClick={() => { setDetail({ ...r, official: phnReceivedOnly, _submitted: !phnReceivedOnly }); detailModal.openModal() }}
+                      className="flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:border-primary hover:text-primary"
+                    >
+                      <Eye size={13} /> View
+                    </button>
+                  ),
+                },
+              ]}
+              rows={submitted || []}
+            />
+          )}
         </div>
       )}
 
@@ -334,7 +378,9 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, isError
                 ? <Badge tone="green">Official · PHN-received</Badge>
                 : detail._queued
                   ? <Badge tone="amber">Queued on this device</Badge>
-                  : <Badge tone="amber">Ready to submit</Badge>}
+                  : detail._submitted
+                    ? <Badge tone="green">Submitted</Badge>
+                    : <Badge tone="amber">Ready to submit</Badge>}
             </p>
             <dl className="grid grid-cols-2 gap-3 text-sm">
               <div><dt className="text-xs text-bodytext">Member</dt><dd className="font-medium">{detail.member ? `${detail.member.first_name || ''} ${detail.member.last_name || ''}` : (detail.member_label || `#${detail.member_id || '—'}`)}</dd></div>

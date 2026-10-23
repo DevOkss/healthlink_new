@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, NavLink, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, Home, Users, Syringe, Pill, HeartHandshake,
-  ClipboardList, BarChart3, FileText, Menu, X, LogOut, Network, Download, Venus, Database,
+  ClipboardList, BarChart3, FileText, Menu, X, LogOut, Network, Download, Venus, Database, UserCheck,
 } from 'lucide-react'
 import { useAuth } from '../services/auth'
 import { roleSlug } from '../lib/role'
@@ -23,6 +23,7 @@ const ALL_ITEMS = {
   clusters: { to: '/clusters', label: 'Clusters & Barangays', icon: Network },
   submissions: { to: '/submissions', label: 'Submissions', icon: ClipboardList },
   wra: { to: '/wra', label: 'WRA', icon: Venus },
+  eligibility: { to: '/eligibility', label: 'Eligibility', icon: UserCheck },
   records: { to: '/records', label: 'All Records', icon: Database },
   analytics: { to: '/analytics', label: 'Analytics', icon: BarChart3 },
   reports: { to: '/reports', label: 'Reports', icon: FileText },
@@ -36,30 +37,30 @@ const SECTIONS_BY_ROLE = {
   'bhw-head': [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Manage', keys: ['users'] },
-    { heading: 'Workflow', keys: ['submissions', 'records'] },
+    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
     { heading: 'Insights', keys: ['analytics', 'reports'] },
   ],
   bhw: [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Collect', keys: ['offline'] },
-    { heading: 'Field Records', keys: ['households', 'wra', 'deworming', 'vitamin-a', 'family-planning'] },
+    { heading: 'Field Records', keys: ['households', 'wra', 'eligibility', 'deworming', 'vitamin-a', 'family-planning'] },
     { heading: 'My Submissions', keys: ['submissions'] },
     { heading: 'Insights', keys: ['analytics'] },
   ],
   rhm: [
     { heading: 'Overview', keys: ['dashboard'] },
-    { heading: 'Workflow', keys: ['submissions', 'records'] },
+    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
     { heading: 'Insights', keys: ['analytics', 'reports'] },
   ],
   'rhm-head': [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Manage', keys: ['users'] },
-    { heading: 'Workflow', keys: ['submissions', 'records'] },
+    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
     { heading: 'Insights', keys: ['analytics', 'reports'] },
   ],
   phn: [
     { heading: 'Overview', keys: ['dashboard'] },
-    { heading: 'Workflow', keys: ['submissions', 'records'] },
+    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
     { heading: 'Insights', keys: ['analytics', 'reports'] },
   ],
 }

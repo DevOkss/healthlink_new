@@ -20,10 +20,14 @@ class MemberController extends Controller {
         // §13: BHWs see members of their assigned barangays; RHMs of their cluster
         if (in_array($slug, ['bhw', 'bhw-head'], true)) {
             $ids = \App\Services\ScopeService::userBarangayIds($user);
-            if (!empty($ids)) $q->whereHas('household.family', fn($w) => $w->whereIn('barangay_id', $ids));
+            // A6 (ledger 6): an unassigned unit-scoped caller gets a clean
+            // empty page - never the city-wide member list.
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereHas('household.family', fn($w) => $w->whereIn('barangay_id', $ids));
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $ids = \App\Services\ScopeService::userClusterIds($user);
-            if (!empty($ids)) $q->whereHas('household.family', fn($w) => $w->whereIn('cluster_id', $ids));
+            if (empty($ids)) $q->whereRaw('1 = 0');
+            else $q->whereHas('household.family', fn($w) => $w->whereIn('cluster_id', $ids));
         }
         return response()->json($q->paginate($request->integer('per_page', 15)));
     }
