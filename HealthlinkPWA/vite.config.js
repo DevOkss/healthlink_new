@@ -30,7 +30,7 @@ export default defineConfig({
         navigateFallback: '/index.html',
         runtimeCaching: [
           {
-            urlPattern: /^https?:\/\/localhost:8000\/api\/.*/i,
+            urlPattern: /^https?:\/\/[^/]+\/api\/.*/i,
             handler: 'NetworkFirst',
             options: { cacheName: 'healthlink-api', networkTimeoutSeconds: 5 },
           },
