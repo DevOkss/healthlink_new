@@ -115,6 +115,17 @@ class SubmissionController extends Controller {
             'items.*.record_type' => 'required|in:family,household,member,deworming,vitamin_a,family_planning',
             'items.*.record_id' => 'required|integer',
         ]);
+        // Origination is BHW-only (plan T2, ruling A1): the collector's own
+        // household and service flows are the only legitimate entry point, so
+        // every other role - bhw-head, rhm, rhm-head, phn and admin alike,
+        // with no carve-out - is refused. Fail-closed: the check sits after
+        // validation (which writes nothing) and before every write, so a
+        // refused caller leaves no Submission, no SubmissionItem, no
+        // SubmissionAction and no supersede pass behind. The refusal shape
+        // follows the house role-refusal precedent (UserController::store).
+        if ($request->user()->load('role')->role?->slug !== 'bhw') {
+            return response()->json(['message' => 'Only BHW members may create submissions.'], 403);
+        }
         $barangay = \App\Models\Barangay::find($data['barangay_id']);
         // Service records may only be submitted once their household's
         // collected data is synced and officially received by the PHN.
@@ -260,6 +271,13 @@ class SubmissionController extends Controller {
             'receive' => 'Completed',
             'return' => 'BHW Head',
         };
+        // Next-desk guard (plan T3): a batch may only travel to a desk that is
+        // actually staffed. Refused here - after the destination stage is
+        // computed, before it is applied - so a blocked hand-off writes
+        // nothing at all.
+        if (($refusal = $this->nextDeskRefusal($submission, $data['action'], $stage)) !== null) {
+            return response()->json(['message' => $refusal], 422);
+        }
         $submission->update(['status' => $to, 'current_stage' => $stage,
             'submitted_at' => $data['action'] === 'submit' ? now() : $submission->submitted_at,
             'approved_at' => $data['action'] === 'approve' ? now() : $submission->approved_at,
@@ -268,5 +286,65 @@ class SubmissionController extends Controller {
         SubmissionAction::create(['submission_id' => $submission->id, 'user_id' => $user->id, 'action' => $data['action'], 'remarks' => $data['remarks'] ?? null, 'from_status' => $from, 'to_status' => $to]);
         \App\Services\NotificationService::broadcast($submission->fresh(), $data['action'], $user, $data['remarks'] ?? null);
         return response()->json(['data' => $submission->fresh()->load(['items', 'actions'])]);
+    }
+
+    // Next-desk guard (plan T3; rulings A2/A3/A4). A hand-off puts the batch
+    // on another desk, and a desk nobody covers is a queue nobody can see -
+    // the batch would strand there instead of travelling on. So the
+    // destination desk has to be staffed before the batch is allowed to move.
+    //
+    // "Staffed" is covering-user semantics, the same ones the queue itself
+    // scopes a desk with (ScopeService::userBarangayIds / userClusterIds):
+    // an active bhw-head whose barangay assignments include the batch's
+    // barangay, an active rhm whose clusters (direct or barangay-derived)
+    // include the batch's cluster, or any active phn. A role that merely
+    // exists is not a staffed desk - that would pass a role-level check and
+    // still strand the batch (ruling A3), so the coverage is derived through
+    // ScopeService rather than a hand-rolled join that could drift from
+    // userClusterIds()'s barangay-derived clusters.
+    //
+    // Fail-closed: a missing, inactive or uncovered receiver refuses, and so
+    // does an undeterminable coverage. The refusal is a 422 - the caller is
+    // allowed to act, the world-state is what refuses - and it is raised
+    // before any write, so a blocked hand-off leaves no status change, no
+    // SubmissionAction and no broadcast behind (ruling A4).
+    private function nextDeskRefusal(Submission $submission, string $action, string $destination): ?string {
+        // Only the two hand-offs that move the batch to the next desk are
+        // guarded; return (backward) and receive (terminal) carry no next desk.
+        if (!in_array($action, ['submit', 'forward'], true)) return null;
+
+        // The destination stage names the desk that has to be staffed.
+        $desk = match ($destination) {
+            'BHW Head' => ['role' => 'bhw-head', 'scope' => 'barangay',
+                'missing' => 'no active BHW Head covers this barangay yet. Ask the admin to create the BHW Head account first.'],
+            'RHM' => ['role' => 'rhm', 'scope' => 'cluster',
+                'missing' => 'no active RHM covers this cluster yet. Ask the admin to create the RHM account first.'],
+            'PHN' => ['role' => 'phn', 'scope' => 'any',
+                'missing' => 'no active PHN account exists yet. Ask the admin to create the PHN account first.'],
+            default => null,
+        };
+        // A destination that is not a known desk cannot be staffed-checked, so
+        // it is refused rather than waved through (fail-closed).
+        if ($desk === null) return "Cannot {$action}: the destination desk is unknown, so the batch cannot be handed off.";
+
+        // The receiver has to be an active user of the receiving role whose
+        // scope covers the batch's own address.
+        $staffed = \App\Models\User::query()
+            ->where('is_active', true)
+            ->whereHas('role', fn($q) => $q->where('slug', $desk['role']))
+            ->get()
+            ->contains(function ($receiver) use ($submission, $desk) {
+                return match ($desk['scope']) {
+                    'barangay' => $submission->barangay_id !== null
+                        && in_array((int) $submission->barangay_id, \App\Services\ScopeService::userBarangayIds($receiver), true),
+                    'cluster' => $submission->cluster_id !== null
+                        && in_array((int) $submission->cluster_id, \App\Services\ScopeService::userClusterIds($receiver), true),
+                    // The PHN desk is unrestricted: any active PHN can receive.
+                    default => true,
+                };
+            });
+        if ($staffed) return null;
+
+        return "Cannot {$action}: {$desk['missing']}";
     }
 }

@@ -380,7 +380,6 @@ export function SubmissionsPage() {
     <div>
       <PageHeader
         title="Submissions" subtitle="BHW → BHW Head → RHM → PHN. Only PHN-received = official." icon={ClipboardList} crumbs="Home / Submissions"
-        actions={<Button size="sm" onClick={createModal.openModal}>+ New submission</Button>}
       />
       <div className="mb-3 flex items-center justify-between gap-2">
         <span className="flex flex-wrap gap-2">
@@ -429,6 +428,16 @@ export function SubmissionsPage() {
           ),
         },
       ]} rows={data?.data || []} />
+
+      {/* T4b/F3 — bhw-only empty-state pointer: the create button is gone for
+          every role (T4) and bhw originates from the collection flows, so an
+          empty queue must not read as a dead end for them. Other roles keep
+          the plain empty state. */}
+      {!isLoading && !isError && (data?.data || []).length === 0 && myRole === 'bhw' && (
+        <p className="mt-2 text-xs text-bodytext">
+          Nothing here yet? Submissions start from your collection flows — Households, Deworming, Vitamin A and Family Planning. Submit there and the batch appears in this queue.
+        </p>
+      )}
 
       {/* Create */}
       <Modal open={createModal.open} onClose={createModal.close} title="New submission"

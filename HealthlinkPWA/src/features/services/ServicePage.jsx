@@ -53,6 +53,21 @@ const CONFIG = {
   },
 }
 
+// The hand-off that pushes a batch into the chain (action=submit). When the
+// next-desk guard refuses it (422), the batch already exists on the server —
+// either the resumed one or the draft store() just created — so the error is
+// marked for onError to append the draft-saved guidance (T4b/F1c; the backend
+// message itself is shown verbatim, append-only). A store() refusal
+// (received-gate 422) happens before any batch exists and gets no hint.
+async function submitTransition(id, remarks) {
+  try {
+    return await api.post(`/submissions/${id}/transition`, { action: 'submit', remarks })
+  } catch (e) {
+    e.transitionRefused = true
+    throw e
+  }
+}
+
 // Service records browser (BHW).
 // - Deworming and Vitamin A: manual dose entry is closed (R7) — the D/V
 //   workflow starts at the eligibility list (/eligibility), and doses are
@@ -149,14 +164,32 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
     mutationFn: async ({ label, rows }) => {
       const first = rows[0]
       if (!first?.barangay_id && !first?.member) throw new Error('Missing barangay for submission.')
+      const items = rows.map((r) => ({ record_type: type, record_id: r.id }))
+
+      // Same lookup-before-create the Households submit uses (T4b/F1b): if
+      // these records already sit in one of my returned/rejected/draft
+      // submissions, resubmit THAT instead of creating a second row. A submit
+      // refused by the next-desk guard leaves the just-created draft saved,
+      // and a retry that creates again would mint a duplicate batch once the
+      // desk is staffed — resume it instead.
+      const open = (await api.get('/submissions', {
+        params: { status: 'returned,rejected,draft', per_page: 200 },
+      })).data.data || []
+      const ids = new Set(rows.map((r) => r.id))
+      const existing = open.find((s) => (s.items || []).some((i) => i.record_type === type && ids.has(i.record_id)))
+      if (existing) {
+        await submitTransition(existing.id, 'Updated after review.')
+        return { label, count: rows.length, resubmitted: true }
+      }
+
       const sub = (await api.post('/submissions', {
         barangay_id: first.barangay_id,
         calendar_year: +(first.calendar_year || year || new Date().getFullYear()),
         submission_type: cfg.typeLabel,
-        items: rows.map((r) => ({ record_type: type, record_id: r.id })),
+        items,
       })).data.data
-      await api.post(`/submissions/${sub.id}/transition`, { action: 'submit' })
-      return { label, count: rows.length }
+      await submitTransition(sub.id)
+      return { label, count: rows.length, resubmitted: false }
     },
     onSuccess: ({ label, count }) => {
       qc.invalidateQueries({ queryKey: ['service-ready'] })
@@ -165,7 +198,18 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
       setArmAll(false)
       toast.success(`${label} submitted (${count} record${count === 1 ? '' : 's'}) — sent to BHW Head.`)
     },
-    onError: (e) => { setArmAll(false); toast.error(e.response?.data?.message || e.message || 'Submit failed.') },
+    onError: (e) => {
+      setArmAll(false)
+      const msg = e.response?.data?.message || e.message || 'Submit failed.'
+      // Longer duration (T4b/F2): these refusals block the workflow and carry
+      // guidance worth reading — every other toast keeps the 4.5s default.
+      toast.error(
+        e.transitionRefused
+          ? `${msg} Your draft is saved — you can submit it from Submissions once the account exists.`
+          : msg,
+        8000,
+      )
+    },
   })
 
   const submitAll = () => {

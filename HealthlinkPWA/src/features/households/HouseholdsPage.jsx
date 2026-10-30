@@ -12,6 +12,21 @@ import { SyncBadge } from '../../components/status/SyncBadge'
 import { ExportButton } from '../../components/reports/ExportButton'
 import { useToast } from '../../components/ui/Toaster'
 
+// The hand-off that pushes a batch into the chain (action=submit). When the
+// next-desk guard refuses it (422), the batch already exists on the server —
+// either the resumed one or the draft store() just created — so the error is
+// marked for onError to append the draft-saved guidance (T4b/F1c; the backend
+// message itself is shown verbatim, append-only). A store() refusal
+// (received-gate 422) happens before any batch exists and gets no hint.
+async function submitTransition(id, remarks) {
+  try {
+    return await api.post(`/submissions/${id}/transition`, { action: 'submit', remarks })
+  } catch (e) {
+    e.transitionRefused = true
+    throw e
+  }
+}
+
 // Households browse + submit staging (BHW).
 // - Tab 1 "Official": households in PHN-received submissions (read-only).
 // - Tab 2 "Ready to submit": synced working households, submittable as a
@@ -87,18 +102,19 @@ export function HouseholdsPage() {
 
       // If these records are already sitting in one of my returned/rejected
       // submissions, resubmit THAT instead of creating a second row. The
-      // corrections were applied to the same records in place, so the existing
-      // submission_items already point at the updated data — a new submission
-      // would just duplicate it and leave the rejected one stranded.
+      // corrections were applied to the same records in place, so the
+      // existing submission_items already point at the updated data — a new
+      // submission would just duplicate it and leave the rejected one stranded.
+      // 'draft' too (T4b/F1a): a submit refused by the next-desk guard leaves
+      // the just-created draft saved, and a retry that creates again would
+      // mint a duplicate batch once the desk is staffed — resume it instead.
       const open = (await api.get('/submissions', {
-        params: { status: 'returned,rejected', per_page: 200 },
+        params: { status: 'returned,rejected,draft', per_page: 200 },
       })).data.data || []
       const ids = new Set(hhs.map((h) => h.id))
       const existing = open.find((s) => (s.items || []).some((i) => i.record_type === 'household' && ids.has(i.record_id)))
       if (existing) {
-        await api.post(`/submissions/${existing.id}/transition`, {
-          action: 'submit', remarks: 'Updated after review.',
-        })
+        await submitTransition(existing.id, 'Updated after review.')
         return { label, count: items.length, resubmitted: true }
       }
 
@@ -107,7 +123,7 @@ export function HouseholdsPage() {
         barangay_id: barangay, calendar_year: +year || new Date().getFullYear(),
         submission_type: hasMembers ? 'mixed' : 'household', items,
       })).data.data
-      await api.post(`/submissions/${sub.id}/transition`, { action: 'submit' })
+      await submitTransition(sub.id)
       return { label, count: items.length, resubmitted: false }
     },
     onSuccess: ({ label, count, resubmitted }) => {
@@ -119,7 +135,18 @@ export function HouseholdsPage() {
         ? `${label} resubmitted (${count} records) — back with the BHW Head.`
         : `${label} submitted (${count} records) — sent to BHW Head.`)
     },
-    onError: (e) => { setArmAll(false); toast.error(e.response?.data?.message || e.message || 'Submit failed.') },
+    onError: (e) => {
+      setArmAll(false)
+      const msg = e.response?.data?.message || e.message || 'Submit failed.'
+      // Longer duration (T4b/F2): these refusals block the workflow and carry
+      // guidance worth reading — every other toast keeps the 4.5s default.
+      toast.error(
+        e.transitionRefused
+          ? `${msg} Your draft is saved — you can submit it from Submissions once the account exists.`
+          : msg,
+        8000,
+      )
+    },
   })
 
   const submitAll = () => {

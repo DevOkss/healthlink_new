@@ -18,16 +18,18 @@ export function ToastProvider({ children }) {
     setToasts((t) => t.filter((x) => x.key !== key))
   }, [])
 
-  const push = useCallback((tone, message) => {
+  // Duration is optional (ms) — callers that omit it get the app-wide 4.5s
+  // default, so every existing call site behaves exactly as before (T4b/F2).
+  const push = useCallback((tone, message, duration) => {
     const key = ++seq
     setToasts((t) => [...t.slice(-3), { key, tone, message }])
-    setTimeout(() => dismiss(key), 4500)
+    setTimeout(() => dismiss(key), duration || 4500)
   }, [dismiss])
 
   const api = {
-    success: (message) => push('success', message),
-    error: (message) => push('error', message),
-    info: (message) => push('info', message),
+    success: (message, duration) => push('success', message, duration),
+    error: (message, duration) => push('error', message, duration),
+    info: (message, duration) => push('info', message, duration),
   }
 
   return (
