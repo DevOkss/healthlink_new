@@ -126,6 +126,29 @@ class SubmissionController extends Controller {
         if ($request->user()->load('role')->role?->slug !== 'bhw') {
             return response()->json(['message' => 'Only BHW members may create submissions.'], 403);
         }
+        // Unit-scope guard on the batch (plan T2, rulings A1/A2/A3). A batch may
+        // only reference records the caller can actually access: the declared
+        // address must pass ScopeService::canAccessBarangay() (barangay-level,
+        // no purok - the address names the desk, not the data) and EVERY
+        // record_id of all six item types must pass
+        // ScopeService::canAccessRecord() (each id resolved to its family and
+        // judged WITH purok, exactly like the write paths).
+        //
+        // The refusal shape is the house store-guard precedent - 403 with
+        // {"message": "Forbidden for this barangay/purok"} (FamilyController,
+        // HouseholdController, MemberController, ServiceRecordController) - and
+        // it is ONE refusal for the whole batch, with no per-item detail: a
+        // refused actor learns nothing about which record tripped the gate
+        // (the A5-R1 concealment rationale, ServiceRecordController.php:164-170).
+        // Fail-closed: a missing record is refused exactly like a foreign one,
+        // so the operation carries no existence oracle. The gate sits before
+        // the received-gate and before every write, so a refused batch leaves
+        // no Submission, no SubmissionItem, no SubmissionAction and no
+        // supersede pass behind - and scope is judged before officialness, so
+        // a refused actor cannot read a record's official state off a 422.
+        if (($refusal = $this->scopeRefusal($request->user(), $data)) !== null) {
+            return response()->json(['message' => $refusal], 403);
+        }
         $barangay = \App\Models\Barangay::find($data['barangay_id']);
         // Service records may only be submitted once their household's
         // collected data is synced and officially received by the PHN.
@@ -150,6 +173,26 @@ class SubmissionController extends Controller {
         SubmissionAction::create(['submission_id' => $sub->id, 'user_id' => $request->user()->id, 'action' => 'create', 'from_status' => null, 'to_status' => 'draft']);
         $this->supersedeOlder($sub, $request->user()->id);
         return response()->json(['data' => $sub->load('items')], 201);
+    }
+
+    // The unit-scope guard's decision (plan T2): null when the batch may
+    // proceed, the refusal message when it may not. Two checks, both reusing
+    // the primitives the write paths already use - no new mechanism.
+    private function scopeRefusal(\App\Models\User $user, array $data): ?string {
+        // The address names the desk, not the data: barangay-level, no purok.
+        if (!\App\Services\ScopeService::canAccessBarangay($user, (int) $data['barangay_id'])) {
+            return 'Forbidden for this barangay/purok';
+        }
+        // Every referenced record of all six item types, resolved to its family
+        // and judged with purok. canAccessRecord() answers false for a missing
+        // record too, so a nonexistent id is refused exactly like a foreign one
+        // - no existence oracle, and no dangling submission item.
+        foreach ($data['items'] as $item) {
+            if (!\App\Services\ScopeService::canAccessRecord($user, $item['record_type'], (int) $item['record_id'])) {
+                return 'Forbidden for this barangay/purok';
+            }
+        }
+        return null;
     }
 
     // Building a batch again after a rejection used to leave the old row alive,
