@@ -21,6 +21,15 @@ function Guard() {
   return <AppLayout><Outlet /></AppLayout>
 }
 
+// A saved session survives restarts, so an authenticated user should never be
+// sent back to the marketing or login screens just because the app reopened.
+function PublicOnly({ element }) {
+  const { user } = useAuth()
+  const token = localStorage.getItem('healthlink_token')
+  if (user || token) return <Navigate to="/dashboard" replace />
+  return element
+}
+
 function RoleRoute({ nav, element }) {
   const { user } = useAuth()
   if (user && !canVisit(user, nav)) return <Navigate to="/dashboard" replace />
@@ -30,8 +39,8 @@ function RoleRoute({ nav, element }) {
 export function Router() {
   return (
     <Routes>
-      <Route path="/" element={<LandingPage />} />
-      <Route path="/login" element={<LoginPage />} />
+      <Route path="/" element={<PublicOnly element={<LandingPage />} />} />
+      <Route path="/login" element={<PublicOnly element={<LoginPage />} />} />
       <Route element={<Guard />}>
         <Route path="/dashboard" element={<DashboardPage />} />
         <Route path="/households" element={<RoleRoute nav="households" element={<HouseholdsPage />} />} />

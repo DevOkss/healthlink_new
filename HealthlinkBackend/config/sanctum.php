@@ -50,6 +50,8 @@ return [
     |
     */
 
+    // Null = tokens never expire on their own. The PWA session therefore lasts
+    // until the user logs out or the token is explicitly revoked.
     'expiration' => null,
 
     /*

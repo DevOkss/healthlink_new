@@ -63,6 +63,22 @@ class HealthlinkTest extends TestCase {
         $this->withToken($token)->getJson('/api/me')->assertOk();
     }
 
+    // The PWA should not ask for credentials again on every launch. Tokens have
+    // no expires_at and must remain valid until the user explicitly logs out.
+    public function test_login_token_stays_valid_until_logout(): void {
+        $admin = $this->makeUser('admin');
+        $token = $this->postJson('/api/login', ['username' => $admin->username, 'password' => 'password'])
+            ->assertOk()->json('token');
+
+        $this->withToken($token)->getJson('/api/me')->assertOk();
+        $this->travel(5)->years();
+        $this->withToken($token)->getJson('/api/me')->assertOk();
+
+        $this->withToken($token)->postJson('/api/logout')->assertOk();
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token)->getJson('/api/me')->assertUnauthorized();
+    }
+
     public function test_family_household_member_flow_with_eligibility(): void {
         $bhw = $this->makeUser('bhw');
         $barangay = Barangay::first();
