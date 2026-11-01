@@ -1,10 +1,12 @@
-import { createContext, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import api from './api'
 import { cacheAssignment, clearAssignment } from '../lib/assignment'
 
 const AuthContext = createContext(null)
 
 export function AuthProvider({ children }) {
+  const qc = useQueryClient()
   const [user, setUser] = useState(() => {
     try { return JSON.parse(localStorage.getItem('healthlink_user')) || null } catch { return null }
   })
@@ -13,12 +15,17 @@ export function AuthProvider({ children }) {
   // Persisted session: token + profile live in localStorage, tokens never
   // expire server-side. A reload (even fully offline) restores the cached
   // session — only an explicit logout or a 401 (revoked/deactivated) clears it.
-  const clearSession = () => {
+  const clearSession = useCallback(() => {
     localStorage.removeItem('healthlink_token')
     localStorage.removeItem('healthlink_user')
     clearAssignment()
+    // Server-scoped data (user roster, households, submissions) must never
+    // survive into the next session. QueryClient lives for the whole app, so
+    // without this a head logging in after an admin sees the admin's cached
+    // roster until a full reload.
+    qc.clear()
     setUser(null)
-  }
+  }, [qc])
 
   useEffect(() => {
     const token = localStorage.getItem('healthlink_token')
@@ -34,7 +41,7 @@ export function AuthProvider({ children }) {
     }).catch((e) => {
       if (e.response?.status === 401) clearSession()
     })
-  }, [])
+  }, [clearSession])
 
   const login = async (username, password) => {
     setLoading(true)
@@ -46,6 +53,7 @@ export function AuthProvider({ children }) {
       localStorage.setItem('healthlink_user', JSON.stringify(u))
       clearAssignment()
       cacheAssignment(u.barangays)
+      qc.clear()
       setUser(u)
       return u
     } finally { setLoading(false) }

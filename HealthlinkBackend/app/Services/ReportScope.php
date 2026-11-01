@@ -16,6 +16,7 @@ class ReportScope {
         'wra' => 'WRA (Women of Reproductive Age)',
         'masterlist' => 'Household Masterlisting',
         'deworming_vitamin_a' => 'Deworming & Vitamin A',
+        'eligible_members' => 'Deworming / Vitamin A Eligible Members',
     ];
 
     public function __construct(private User $user) {
@@ -42,6 +43,11 @@ class ReportScope {
             // Deworming and Vitamin A run twice a year, so a batch is normally
             // one round of one year. 1 or 2, or null for every round.
             'round' => in_array($request->integer('round'), [1, 2], true) ? $request->integer('round') : null,
+            // PHN receipt half-year (1 = Jan-Jun, 2 = Jul-Dec), used by the
+            // eligible-member roster.
+            'period' => in_array($request->integer('period'), [1, 2], true) ? $request->integer('period') : null,
+            // Family planning User / Non-user, used by the FP and WRA reports.
+            'status' => in_array($request->status, ['User', 'Non-user'], true) ? $request->status : null,
             'search' => trim((string) $request->search),
         ];
     }
@@ -118,6 +124,10 @@ class ReportScope {
     public function rhmNameForFamily($family): ?string {
         $clusterId = $family->cluster_id ?: $family->barangay?->cluster_id;
         if (!$clusterId) return null;
+        return $this->midwifeForCluster((int) $clusterId);
+    }
+
+    private function midwifeForCluster(int $clusterId): ?string {
         $head = \App\Models\User::whereHas('role', fn($q) => $q->where('slug', 'rhm-head'))
             ->whereHas('clusters', fn($q) => $q->where('clusters.id', $clusterId))->first();
         if ($head) return $head->name;
@@ -160,6 +170,22 @@ class ReportScope {
             ? ($this->bhwName($f['bhw_user_id']) ?? '—')
             : ($this->slug() === 'bhw' ? $this->user->name : 'All');
 
-        return compact('barangay', 'purok', 'bhw');
+        // The midwife answers for the barangays actually in scope, so the
+        // report header is true for a single selected barangay as well as a
+        // whole cluster.
+        $midwives = [];
+        if (is_array($ids)) {
+            $clusterIds = \App\Models\Barangay::whereIn('id', $ids)
+                ->pluck('cluster_id')->filter()->unique();
+            foreach ($clusterIds as $clusterId) {
+                $name = $this->midwifeForCluster((int) $clusterId);
+                if ($name) $midwives[] = $name;
+            }
+        }
+        $midwife = $midwives
+            ? implode(', ', array_values(array_unique($midwives)))
+            : (is_array($ids) ? 'None in scope' : 'All');
+
+        return compact('barangay', 'purok', 'bhw', 'midwife');
     }
 }

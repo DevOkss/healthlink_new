@@ -90,7 +90,28 @@ class UserController extends Controller {
         return response()->json(['data' => $user->load(['role','barangays','clusters'])], 201);
     }
 
-    public function show(User $user) {
+    // A roster row is visible only to the desk that owns it: admin sees all,
+    // a BHW Head sees BHWs in its barangay, an RHM Head sees RHMs in its
+    // cluster. index() enforces this by filtering; show() must enforce the same
+    // rule or a scoped head can read any account by guessing its id.
+    protected function visibleTo(User $actor, User $target): bool {
+        $actor->loadMissing(['role', 'barangays', 'clusters']);
+        $target->loadMissing(['role', 'barangays', 'clusters']);
+        $actorSlug = $actor->role?->slug;
+        if ($actorSlug === 'admin') return true;
+        if ($actorSlug === 'bhw-head') {
+            return $target->role?->slug === 'bhw'
+                && !empty(array_intersect(ScopeService::userBarangayIds($actor), $target->barangays->pluck('id')->all()));
+        }
+        if ($actorSlug === 'rhm-head') {
+            return $target->role?->slug === 'rhm'
+                && !empty(array_intersect(ScopeService::userClusterIds($actor), $target->clusters->pluck('id')->all()));
+        }
+        return false;
+    }
+
+    public function show(Request $request, User $user) {
+        abort_unless($this->visibleTo($request->user(), $user), 403, 'You cannot view users outside your scope.');
         return response()->json(['data' => $user->load(['role','barangays','clusters'])]);
     }
 

@@ -32,11 +32,40 @@ class ServiceRecordController extends Controller {
         $rtype = array_key_exists($type, $map) ? $type : 'deworming';
         $model = $map[$rtype];
         $year = $request->calendar_year ? (int) $request->calendar_year : null;
-        $q = $model::with('member')->orderByDesc('id')
+        // §13: BHWs see their assigned barangays, RHMs their clusters. The
+        // filter below can only narrow this, never widen it.
+        $user = $request->user()->load(['role', 'barangays', 'clusters']);
+        $slug = $user->role->slug;
+        $scopeBarangayIds = ScopeService::userBarangayIds($user);
+        $scopeClusterIds = ScopeService::userClusterIds($user);
+        $q = $model::with(['member.family.household.barangay'])->orderByDesc('id')
             ->when($request->member_id, fn($w) => $w->where('member_id', $request->member_id))
-            ->when($request->household_id, fn($w) => $w->whereHas('member', fn($x) => $x->where('household_id', $request->household_id)))
+            ->when($request->family_id, fn($w) => $w->whereHas('member', fn($x) => $x->where('family_id', $request->family_id)))
+            ->when($request->household_id, fn($w) => $w->whereHas('member.family', fn($x) => $x->where('household_id', $request->household_id)))
             ->when($year, fn($w) => $w->where('calendar_year', $year))
-            ->when($request->barangay_id, fn($w) => $w->where('barangay_id', $request->barangay_id));
+            ->when($request->barangay_ids || $request->barangay_id, fn($w) => $w->whereIn('barangay_id',
+                ScopeService::intList($request->barangay_ids ?? $request->barangay_id)))
+            // Family planning is either a User or a Non-user survey. The
+            // filter is ignored for the other service types, whose rows carry
+            // no such column, rather than emptying their lists.
+            ->when($rtype === 'family_planning' && in_array($request->status, ['User', 'Non-user'], true),
+                fn($w) => $w->where('status', $request->status))
+            // Name search across the member's first/last name, grouped so an
+            // OR never escapes the scope gates below.
+            ->when($request->search, fn($w) => $w->whereHas('member', fn($x) => $x->where(fn($y) => $y
+                ->where('first_name', 'like', "%{$request->search}%")
+                ->orWhere('last_name', 'like', "%{$request->search}%"))))
+            ->when(in_array($slug, ['bhw', 'bhw-head'], true),
+                fn($w) => empty($scopeBarangayIds)
+                    ? $w->whereRaw('1 = 0')
+                    : $w->whereIn('barangay_id', $scopeBarangayIds))
+            // Cluster scope is resolved through the member's household, so it
+            // also covers older rows whose cluster_id was never stamped.
+            ->when(in_array($slug, ['rhm', 'rhm-head'], true),
+                fn($w) => empty($scopeClusterIds)
+                    ? $w->whereRaw('1 = 0')
+                    : $w->whereHas('member.family.household',
+                        fn($x) => $x->whereIn('cluster_id', $scopeClusterIds)));
 
         // ?round=1|2 — deworming and Vitamin A are semiannual, so the BHW
         // submits each round as its own batch. Family planning is annual and has
@@ -70,6 +99,18 @@ class ServiceRecordController extends Controller {
                 ->when($dates['date_to'] ?? null, fn($w) => $w->whereDate('date_given', '<=', $dates['date_to']));
         }
 
+        // D/V age windows. The same bounds the write paths enforce at creation
+        // time, applied again at read time so a later birth-date correction
+        // cannot leave an ineligible member on the official list:
+        // deworming 1-19 whole years, Vitamin A 6-59 whole months.
+        if ($rtype === 'deworming') {
+            $q->whereHas('member', fn($w) => $w->whereDate('birth_date', '<=', now()->subYears(1))
+                ->whereDate('birth_date', '>', now()->subYears(20)));
+        } elseif ($rtype === 'vitamin_a') {
+            $q->whereHas('member', fn($w) => $w->whereDate('birth_date', '<=', now()->subMonths(6))
+                ->whereDate('birth_date', '>', now()->subMonths(60)));
+        }
+
         // The read gate. A Deworming or Vitamin A record is visible only once the
         // submission carrying it has been received by the PHN, and this is
         // unconditional: the same set for every role, with no query parameter,
@@ -84,7 +125,19 @@ class ServiceRecordController extends Controller {
         // for every row rather than "match everything". Skipping the call when
         // the list is empty would invert that and leak every unapproved record.
         if (in_array($rtype, self::PHN_ONLY, true)) {
-            $q->whereIn('id', \App\Services\OfficialScope::receivedMap($year)[$rtype] ?? []);
+            // D/V records are official once their member's household is
+            // PHN-received; there is no separate service submission.
+            $q->whereIn('id', \App\Services\OfficialServiceRecords::receivedByType($year)[$rtype] ?? []);
+        } elseif ($rtype === 'family_planning') {
+            // Family planning is collected by the BHW. Reviewing desks only see
+            // the surveys the PHN has received, never the unofficial working
+            // records. The BHW's Received by PHN tab asks for the same set with
+            // ?official=1; its working records stay on the Ready to Submit tab
+            // (?submittable=1) and on Data Collection.
+            $isBhw = $request->user()->loadMissing('role')->role?->slug === 'bhw';
+            if (!$isBhw || $request->boolean('official')) {
+                $q->whereIn('id', \App\Services\OfficialScope::receivedMap($year)['family_planning'] ?? []);
+            }
         }
 
         // ?submittable=1 — ready to submit: the member's household data is
@@ -101,7 +154,7 @@ class ServiceRecordController extends Controller {
                 // Family planning is untouched: it keeps its submittable
                 // semantics exactly as before.
                 $officialHh = \App\Services\OfficialScope::householdIds($year);
-                $q->whereHas('member.household', fn($w) => $w->whereIn('id', $officialHh));
+                $q->whereHas('member.family.household', fn($w) => $w->whereIn('id', $officialHh));
                 $busy = \App\Models\Submission::whereIn('status', ['submitted', 'approved', 'forwarded', 'received'])
                     ->when($year, fn($w) => $w->where('calendar_year', $year))
                     ->with('items')->get()
@@ -110,7 +163,19 @@ class ServiceRecordController extends Controller {
                 if (!empty($busy)) $q->whereNotIn('id', $busy);
             }
         }
-        return response()->json($q->paginate($request->integer('per_page', 15)));
+        $paged = $q->paginate($request->integer('per_page', 15));
+        // Family planning is collected and edited in the field until the PHN
+        // receives it. The list carries that boundary so the client can lock
+        // the row instead of offering an edit the server would refuse.
+        if ($rtype === 'family_planning') {
+            $official = array_flip(\App\Services\OfficialScope::receivedMap()['family_planning'] ?? []);
+            $paged->getCollection()->transform(function ($row) use ($official) {
+                $row->setAttribute('official', isset($official[$row->id]));
+                $row->setAttribute('barangay', $row->member?->family?->household?->barangay?->name);
+                return $row;
+            });
+        }
+        return response()->json($paged);
     }
     // Deworming and Vitamin A run on a semiannual cadence, so a record needs to
 // say which round of the year it belongs to. When the caller does not say,
@@ -158,9 +223,9 @@ public function store(Request $request) {
         }
 
         $member = Member::findOrFail($request->member_id);
-        $household = $member->household()->with('family')->first();
-        $barangayId = $household->family->barangay_id;
-        $clusterId = $household->family->cluster_id;
+        $household = $member->family?->household;
+        $barangayId = $household?->barangay_id;
+        $clusterId = $household?->cluster_id;
         // The store path is scoped like every other write: the actor must match
         // the member's family barangay (and purok, for BHW) or the request is
         // refused. Checked before the eligibility, validation and duplicate
@@ -168,17 +233,17 @@ public function store(Request $request) {
         // neither age eligibility nor dose history - and gets the same 403 for
         // an eligible, a malformed or a would-be-duplicate payload alike.
         // Unassigned unit-scoped roles match no unit and fail closed.
-        if (!\App\Services\ScopeService::canAccessBarangay($request->user(), $household->family->barangay_id, $household->family->purok)) {
+        if (!$household || !\App\Services\ScopeService::canAccessBarangay($request->user(), $household->barangay_id, $household->purok)) {
             return response()->json(['message' => 'Forbidden for this barangay/purok'], 403);
         }
         if ($type === 'deworming' && !$member->isDewormingEligible()) {
-            return response()->json(['message' => 'Member not eligible for deworming (1-19 years old)'], 422);
+            return response()->json(['message' => 'Family member not eligible for deworming (1-19 years old)'], 422);
         }
         if ($type === 'vitamin_a' && !$member->isVitaminAEligible()) {
-            return response()->json(['message' => 'Member not eligible for Vitamin A (6-59 months)'], 422);
+            return response()->json(['message' => 'Family member not eligible for Vitamin A (6-59 months)'], 422);
         }
         if ($type === 'family_planning' && !$member->isFamilyPlanningEligible()) {
-            return response()->json(['message' => 'Member not eligible for family planning (women 15+)'], 422);
+            return response()->json(['message' => 'Family member not eligible for family planning (women 15+)'], 422);
         }
         $base = ['member_id' => $member->id, 'barangay_id' => $barangayId, 'cluster_id' => $clusterId, 'created_by' => $request->user()->id];
         if ($type === 'deworming') {
@@ -192,7 +257,7 @@ public function store(Request $request) {
                 ->where('round', $data['round'])
                 ->first();
             if ($existing) {
-                return response()->json(['message' => "Duplicate: this member already has a deworming dose recorded for round {$data['round']} of {$data['calendar_year']}.", 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
+                return response()->json(['message' => "Duplicate: this family member already has a deworming dose recorded for round {$data['round']} of {$data['calendar_year']}.", 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
             }
             $rec = DewormingRecord::create(array_merge($base, $data));
             return response()->json(['data' => $rec], 201);
@@ -205,7 +270,7 @@ public function store(Request $request) {
                 ->where('round', $data['round'])
                 ->first();
             if ($existing) {
-                return response()->json(['message' => "Duplicate: this member already has a Vitamin A dose recorded for round {$data['round']} of {$data['calendar_year']}.", 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
+                return response()->json(['message' => "Duplicate: this family member already has a Vitamin A dose recorded for round {$data['round']} of {$data['calendar_year']}.", 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
             }
             $rec = VitaminARecord::create(array_merge($base, $data));
             return response()->json(['data' => $rec], 201);
@@ -220,14 +285,14 @@ public function store(Request $request) {
         // Partner must be same household
         if (!empty($data['partner_member_id'])) {
             $partner = Member::find($data['partner_member_id']);
-            if ($partner->household_id !== $member->household_id) {
-                return response()->json(['message' => 'Partner must be from the same household'], 422);
+            if ($partner->family_id !== $member->family_id) {
+                return response()->json(['message' => 'Partner must be from the same family'], 422);
             }
         }
         // One record per member per year (annual record, §8) — friendly 422 instead of a raw unique-constraint 500.
         $existingFp = FamilyPlanningRecord::where('member_id', $member->id)->where('calendar_year', $data['calendar_year'])->first();
         if ($existingFp) {
-            return response()->json(['message' => 'Duplicate: a family planning record already exists for this member and year.', 'code' => 'duplicate', 'existing_id' => $existingFp->id], 422);
+            return response()->json(['message' => 'Duplicate: a family planning record already exists for this family member and year.', 'code' => 'duplicate', 'existing_id' => $existingFp->id], 422);
         }
         $rec = FamilyPlanningRecord::create(array_merge($base, $data));
         return response()->json(['data' => $rec], 201);
@@ -273,7 +338,16 @@ public function store(Request $request) {
             'status' => 'sometimes|in:User,Non-user', 'is_pregnant' => 'sometimes|boolean',
             'method_used' => 'nullable|string', 'occupation' => 'nullable|string', 'education' => 'nullable|string',
             'number_of_children' => 'nullable|integer|min:0', 'monthly_income' => 'nullable|numeric',
+            'partner_member_id' => 'nullable|exists:members,id',
         ]);
+        // The partner must belong to the same family as the woman being
+        // recorded, exactly as the create path requires.
+        if (array_key_exists('partner_member_id', $data) && !empty($data['partner_member_id'])) {
+            $partner = Member::find($data['partner_member_id']);
+            if ($partner->family_id !== $rec->member?->family_id) {
+                return response()->json(['message' => 'Partner must be from the same family'], 422);
+            }
+        }
         $rec->fill($data);
         $rec->save();
         return response()->json(['data' => $rec]);

@@ -12,7 +12,11 @@ import { db, setLastSync, SYNC, pendingCreates } from './db'
 // - Successfully synced rows are DELETED from local storage; failures stay
 //   visible with their error until resolved.
 const BASE = {
-  family: '/families', household: '/households', member: '/members',
+  // Household is the top-level collection record; Family is its child. The
+  // local entity names predate the swap and are kept so queued rows from
+  // older devices still resolve; only the endpoint each entity pushes to
+  // changed.
+  family: '/households', household: '/families', member: '/members',
   deworming: '/deworming', vitaminA: '/deworming', familyPlanning: '/deworming',
 }
 const TYPE = { deworming: 'deworming', vitaminA: 'vitamin_a', familyPlanning: 'family_planning' }
@@ -22,6 +26,9 @@ const TYPE = { deworming: 'deworming', vitaminA: 'vitamin_a', familyPlanning: 'f
 // copy. Service records (deworming / vitamin A / family planning) are NOT
 // forked — they are new rows per round or per year and must be created fresh.
 const FORKABLE = new Set(['family', 'household', 'member'])
+// The endpoint/fork vocabulary names the real model (household = top level,
+// family = child); the local entity names are the swapped legacy pair.
+const FORK_TYPE = { family: 'household', household: 'family', member: 'member' }
 const LOCAL_TABLE = { family: 'families', household: 'households', member: 'members' }
 
 function pushed(item) {
@@ -58,20 +65,43 @@ async function rememberId(outboxId, serverId) {
   await db.meta.put({ key: 'idmap', value: map })
 }
 
+// Rows queued before the household/family swap used the old names. Translate
+// them onto the current endpoint vocabulary so a device that went offline
+// mid-upgrade still syncs instead of failing validation.
+function normalizePayload(entity, payload) {
+  const p = { ...payload }
+  if (entity === 'family') {
+    // top-level Household
+    p.household_name = p.household_name ?? p.family_name
+  } else if (entity === 'household') {
+    // child Family
+    p.family_name = p.family_name ?? p.household_name
+    p.household_id = p.household_id ?? p.family_id
+  } else if (entity === 'member') {
+    p.family_id = p.family_id ?? p.household_id
+  }
+  return p
+}
+
 async function processItem(item) {
   const base = BASE[item.entity]
   if (!base) throw new Error('unknown entity ' + item.entity)
   const params = TYPE[item.entity] ? { type: TYPE[item.entity] } : undefined
   if (item.op === 'create') {
-    const payload = await resolveTempRefs(item.payload)
+    const payload = await resolveTempRefs(normalizePayload(item.entity, item.payload))
     const res = await api.post(base, payload, { params })
     const rec = res.data?.data
     if (rec?.id != null) await rememberId(item.id, rec.id)
     return rec || null
+  } else if (item.op === 'delete') {
+    const id = item.payload?.serverId ?? item.payload?.id
+    if (!id) throw new Error('delete without server id')
+    await api.delete(`${base}/${id}`, { params })
+    return null
   } else if (item.op === 'update') {
     // Strip client-only keys; backend validates the rest. `type` travels as a query param.
     // eslint-disable-next-line no-unused-vars
-    const { serverId, id: payloadId, member_label, type, ...changes } = item.payload
+    const { serverId, id: payloadId, member_label, type, ...changes } = normalizePayload(item.entity, item.payload)
     const id = serverId || payloadId
     if (!id) throw new Error('update without server id')
     try {
@@ -81,7 +111,7 @@ async function processItem(item) {
       // The record was received by the PHN, so it is immutable. Rather than
       // stranding the edit, carry it onto the next calendar year's copy and
       // replay it there — that is how yearly household collection actually works.
-      const forked = await forkIntoNextYear(item.entity, id)
+      const forked = await forkIntoNextYear(FORK_TYPE[item.entity], id)
       await api.put(`${base}/${forked.record_id}`, changes, { params })
       await repointLocalRecord(item.entity, id, forked)
       await db.outbox.update(item.id, { payload: { ...item.payload, serverId: forked.record_id } })
@@ -164,6 +194,9 @@ export async function syncOutbox(onProgress) {
   const pending = await db.outbox.where('synced').equals(SYNC.PENDING).toArray()
   let ok = 0, failed = 0, created = 0
   const errors = []
+  // Report the true queue size before the first round-trip so a progress
+  // overlay never shows a stale total.
+  onProgress?.({ ok, failed, total: pending.length })
   for (const item of pending) {
     const r = await syncOne(item.id)
     if (r.ok && !r.skipped) { ok++; if (r.created) created++ }
@@ -194,6 +227,7 @@ export async function syncServiceCreates(entities, onProgress) {
   const items = await pendingCreates(entities)
   let ok = 0, blocked = 0, failed = 0
   const errors = []
+  onProgress?.({ ok, blocked, failed, total: items.length })
 
   for (const item of items) {
     const ref = item.payload?.member_id

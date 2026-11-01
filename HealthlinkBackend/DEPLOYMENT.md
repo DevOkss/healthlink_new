@@ -137,6 +137,33 @@ Notes:
   directory renames.
 - Build `config:cache` **after** the swap, never before.
 
+## Rebuild the schema from scratch (destructive)
+
+`migrate:fresh` drops every table in `healthlink_new`, re-runs all migrations,
+and reseeds roles, clusters, barangays, reference data, and the `admin` user.
+All households, members, submissions, notifications, and tokens are lost.
+
+Always back up first, and keep the app online with maintenance mode:
+
+```bash
+export MYSQL_PWD='<from /var/www/healthlink/.env>'
+mysqldump -h127.0.0.1 -uhealthlink_user --single-transaction --quick \
+  --no-tablespaces --set-gtid-purged=OFF healthlink_new \
+  | gzip > /var/backups/healthlink/healthlink_new-$(date +%Y%m%d-%H%M%S).sql.gz
+
+cd /var/www/healthlink
+sudo -u www-data php artisan down --retry=15
+sudo -u www-data php artisan migrate:fresh --seed --force
+sudo -u www-data php artisan up
+systemctl restart healthlink-queue
+```
+
+Then reset the seeded `admin` password (the seeder creates it with the
+development default) and verify `POST /api/login` returns 200.
+
+A pre-rebuild dump from 2026-10-26 is at
+`/var/backups/healthlink/20261026/healthlink_new-pre-rebuild-20261026.sql.gz`.
+
 ## Rollback
 
 ```bash

@@ -7,6 +7,7 @@ class Submission extends Model {
     public const STATUSES = ['draft','submitted','returned','approved','forwarded','received','rejected'];
     public const STAGES = ['BHW Head','RHM','PHN','Completed','Rejected'];
     public function items() { return $this->hasMany(SubmissionItem::class); }
+    public function snapshots() { return $this->hasMany(SubmissionSnapshot::class); }
     public function actions() { return $this->hasMany(SubmissionAction::class); }
     public function submitter() { return $this->belongsTo(User::class, 'submitted_by'); }
     // The submission that replaced this one, if it was superseded.

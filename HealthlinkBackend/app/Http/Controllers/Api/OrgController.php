@@ -76,7 +76,7 @@ class OrgController extends Controller {
     // only a barangay holding no health record is deleted.
     public function destroyBarangay(Request $request, Barangay $barangay) {
         $dependents = [
-            'families' => $barangay->families()->count(),
+            'households' => $barangay->households()->count(),
             'submissions' => Submission::where('barangay_id', $barangay->id)->count(),
             'assignments' => $barangay->users()->count(),
         ];

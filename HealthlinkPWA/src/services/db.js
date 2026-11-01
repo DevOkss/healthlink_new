@@ -21,6 +21,15 @@ db.version(1).stores({
   meta: 'key',
 })
 
+// Let the sync badge refresh immediately after any local queue change instead
+// of waiting for its polling interval.
+const notifyOutboxChanged = () => {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('healthlink:outbox-changed'))
+}
+db.outbox.hook('creating', notifyOutboxChanged)
+db.outbox.hook('updating', notifyOutboxChanged)
+db.outbox.hook('deleting', notifyOutboxChanged)
+
 export async function queueOp(entity, op, payload) {
   return db.outbox.add({ entity, op, payload, createdAt: new Date().toISOString(), synced: SYNC.PENDING, attempts: 0 })
 }

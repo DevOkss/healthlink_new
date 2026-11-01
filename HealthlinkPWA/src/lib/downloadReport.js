@@ -21,7 +21,13 @@ export async function downloadReport(report, format, params = {}) {
     responseType: 'blob',
   })
 
-  const name = filenameFrom(res.headers?.['content-disposition'], `${report}.${format}`)
+  // The API's format name is "excel", but the saved file must carry the real
+  // Excel extension. Cross-origin responses may also hide Content-Disposition,
+  // in which case this fallback is what names the file.
+  const ext = format === 'excel' ? 'xlsx' : format
+  const fallback = `healthlink-${report}.${ext}`
+  const name = filenameFrom(res.headers?.['content-disposition'], fallback)
+    .replace(/\.excel$/i, '.xlsx')
   const url = URL.createObjectURL(res.data)
   const a = document.createElement('a')
   a.href = url

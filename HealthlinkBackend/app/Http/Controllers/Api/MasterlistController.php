@@ -24,15 +24,15 @@ class MasterlistController extends Controller {
         $barangayIds = \App\Services\ScopeService::userBarangayIds($user);
         $clusterIds = \App\Services\ScopeService::userClusterIds($user);
 
-        $q = Member::with('household.family.barangay')
+        $q = Member::with('family.household.barangay')
             ->whereIn('id', $receivedIds)
-            ->when($barangayId, fn($w) => $w->whereHas('household.family', fn($x) => $x->where('barangay_id', $barangayId)))
+            ->when($barangayId, fn($w) => $w->whereHas('family.household', fn($x) => $x->where('barangay_id', $barangayId)))
             // A6 (ledger 9): an unassigned unit-scoped caller matches no unit
             // and gets a clean empty page - never the city-wide roster.
             ->when(!$barangayId && in_array($slug, ['bhw', 'bhw-head'], true),
-                fn($w) => empty($barangayIds) ? $w->whereRaw('1 = 0') : $w->whereHas('household.family', fn($x) => $x->whereIn('barangay_id', $barangayIds)))
+                fn($w) => empty($barangayIds) ? $w->whereRaw('1 = 0') : $w->whereHas('family.household', fn($x) => $x->whereIn('barangay_id', $barangayIds)))
             ->when(in_array($slug, ['rhm', 'rhm-head'], true),
-                fn($w) => empty($clusterIds) ? $w->whereRaw('1 = 0') : $w->whereHas('household.family', fn($x) => $x->whereIn('cluster_id', $clusterIds)))
+                fn($w) => empty($clusterIds) ? $w->whereRaw('1 = 0') : $w->whereHas('family.household', fn($x) => $x->whereIn('cluster_id', $clusterIds)))
             ->when($request->search, fn($w) => $w->where('last_name', 'like', "%{$request->search}%"));
         return response()->json($q->paginate($request->integer('per_page', 15)));
     }

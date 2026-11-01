@@ -3,17 +3,22 @@ import { bulkReplace, upsertRows, setMeta } from '../services/db'
 
 const stamp = () => new Date().toISOString()
 
-// Shape the server rows into the on-device cache rows. Kept in one place so the
-// full-barangay download and the single-household download stay identical.
-export const toFamilyRow = (f) => ({
-  serverId: f.id, family_name: f.family_name, purok: f.purok, calendarYear: f.calendar_year,
-  water_sanitation: f.water_sanitation, waterSourceId: f.water_source_id ?? null,
-  barangayId: f.barangay_id, barangayName: f.barangay?.name || '',
+// The API's top-level collection record is now Household; Family is the
+// household's child and Member hangs off a family. The on-device tables keep
+// their historical names (families = top level, households = child) so the
+// existing Dexie database does not need a destructive migration — the row
+// shapes below are what maps one onto the other.
+export const toFamilyRow = (h) => ({
+  serverId: h.id, family_name: h.household_name, householdNo: h.household_no || '',
+  purok: h.purok, calendarYear: h.calendar_year,
+  water_sanitation: h.water_sanitation, waterSourceId: h.water_source_id ?? null,
+  barangayId: h.barangay_id, barangayName: h.barangay?.name || '',
+  sanitation: (h.sanitation_types || h.sanitationTypes || []).map((s) => s.slug).filter(Boolean),
   updatedAt: stamp(),
 })
-export const toHouseholdRow = (h, familyServerId) => ({
-  serverId: h.id, familyServerId, householdNo: h.household_no, householdName: h.household_name,
-  is4ps: !!h.is_4ps, updatedAt: stamp(),
+export const toHouseholdRow = (f, householdServerId) => ({
+  serverId: f.id, familyServerId: householdServerId, householdNo: '',
+  householdName: f.family_name, is4ps: !!f.is_4ps, updatedAt: stamp(),
 })
 export const toMemberRow = (m, householdServerId) => ({
   serverId: m.id, householdServerId, firstName: m.first_name, middleName: m.middle_name || '',
@@ -43,6 +48,8 @@ export const SERVICE_MAPPERS = {
     serverId: d.id, memberServerId: d.member_id, calendarYear: d.calendar_year, status: d.status,
     isPregnant: !!d.is_pregnant, methodUsed: d.method_used || '', occupation: d.occupation || '',
     education: d.education || '', children: d.number_of_children || 0, income: d.monthly_income ?? null,
+    partnerMemberId: d.partner_member_id ?? null,
+    official: !!d.official,
     updatedAt: stamp(),
   }),
 }
@@ -57,18 +64,18 @@ const serviceRows = async (params, slow) => {
   return { deworming: dew, vitamin_a: vit, family_planning: fp }
 }
 
-// One-tap offline bundle (§12): the BHW's families with nested households
+// One-tap offline bundle (§12): the BHW's households with nested families
 // and members, plus all three service lists. Overwrites the previous copy.
 export async function downloadOfflineCopy() {
   // Bulk download gets a longer budget — rural connections are slow.
   const slow = { timeout: 120000 }
-  const fams = (await api.get('/families', { params: { per_page: 1000 }, ...slow })).data.data
+  const households = (await api.get('/households', { params: { per_page: 1000 }, ...slow })).data.data
   const famRows = [], hhRows = [], memRows = []
-  for (const f of fams) {
-    famRows.push(toFamilyRow(f))
-    for (const hh of (f.households || [])) {
-      hhRows.push(toHouseholdRow(hh, f.id))
-      for (const x of (hh.members || [])) memRows.push(toMemberRow(x, hh.id))
+  for (const h of households) {
+    famRows.push(toFamilyRow(h))
+    for (const f of (h.families || [])) {
+      hhRows.push(toHouseholdRow(f, h.id))
+      for (const x of (f.members || [])) memRows.push(toMemberRow(x, f.id))
     }
   }
   await bulkReplace('families', famRows)
@@ -78,10 +85,10 @@ export async function downloadOfflineCopy() {
   for (const t of Object.keys(SERVICE_MAPPERS)) await bulkReplace(SERVICE_TABLE[t], svc[t].map(SERVICE_MAPPERS[t]))
   const at = stamp()
   await setMeta('lastPreload', at)
-  return { stamp: at, families: famRows.length, members: memRows.length }
+  return { stamp: at, households: famRows.length, members: memRows.length }
 }
 
-// Targeted download: just one household, its family, its members and their
+// Targeted download: just one household, its families, members and their
 // service records — merged into whatever is already on the device. Used when a
 // submission came back rejected and only that household needs correcting, so
 // the BHW doesn't re-download a whole barangay to fix one record.
@@ -90,9 +97,10 @@ export async function downloadHouseholdCopy(householdId) {
   const hh = (await api.get(`/households/${householdId}`, slow)).data.data
   if (!hh) throw new Error('Household not found.')
 
-  await upsertRows('families', [toFamilyRow(hh.family)])
-  await upsertRows('households', [toHouseholdRow(hh, hh.family_id)])
-  await upsertRows('members', (hh.members || []).map((m) => toMemberRow(m, hh.id)))
+  await upsertRows('families', [toFamilyRow(hh)])
+  const families = hh.families || []
+  await upsertRows('households', families.map((f) => toHouseholdRow(f, hh.id)))
+  await upsertRows('members', families.flatMap((f) => (f.members || []).map((m) => toMemberRow(m, f.id))))
 
   const svc = await serviceRows({ household_id: hh.id }, slow)
   const counts = {}
@@ -102,5 +110,5 @@ export async function downloadHouseholdCopy(householdId) {
   }
   const at = stamp()
   await setMeta('lastPreload', at)
-  return { stamp: at, household: hh, members: (hh.members || []).length, services: counts }
+  return { stamp: at, household: hh, members: families.reduce((n, f) => n + (f.members || []).length, 0), services: counts }
 }

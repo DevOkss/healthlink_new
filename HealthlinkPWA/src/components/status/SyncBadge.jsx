@@ -4,9 +4,11 @@ import { pendingCount, attentionItems, lastSync } from '../../services/db'
 import { syncOutbox } from '../../services/sync'
 import { Badge } from '../ui/ui'
 import { useToast } from '../ui/Toaster'
+import { SyncOverlay } from './SyncOverlay'
 
 export function SyncBadge({ compact = false }) {
   const [s, setS] = useState({ pending: 0, attention: [], last: null, busy: false })
+  const [progress, setProgress] = useState(null)
   const toast = useToast()
   const syncing = useRef(false)
 
@@ -21,11 +23,13 @@ export function SyncBadge({ compact = false }) {
   // "Sync now", per-family Sync, or Sync-all. Never automatic.
   const doSync = async () => {
     if (syncing.current) return
-    if ((await pendingCount()) === 0) { await refresh(); return }
+    const count = await pendingCount()
+    if (count === 0) { await refresh(); return }
     syncing.current = true
     setS((v) => ({ ...v, busy: true }))
+    setProgress({ done: 0, total: count, failed: 0 })
     try {
-      const { ok, failed, total } = await syncOutbox()
+      const { ok, failed, total } = await syncOutbox((p) => setProgress({ done: p.ok + p.failed, total: p.total, failed: p.failed }))
       await refresh()
       if (total > 0) {
         if (failed > 0) toast.error(`${ok} synced, ${failed} need review — see Data Collection.`)
@@ -33,15 +37,23 @@ export function SyncBadge({ compact = false }) {
       }
     } finally {
       syncing.current = false
+      setProgress(null)
       setS((v) => ({ ...v, busy: false }))
     }
   }
 
   useEffect(() => {
     let alive = true
-    const t0 = setTimeout(() => { if (alive) refresh() }, 0)
-    const t = setInterval(() => { if (alive) refresh() }, 8000)
-    return () => { alive = false; clearTimeout(t0); clearInterval(t) }
+    const refreshNow = () => { if (alive) refresh() }
+    const t0 = setTimeout(refreshNow, 0)
+    const t = setInterval(refreshNow, 8000)
+    window.addEventListener('healthlink:outbox-changed', refreshNow)
+    return () => {
+      alive = false
+      clearTimeout(t0)
+      clearInterval(t)
+      window.removeEventListener('healthlink:outbox-changed', refreshNow)
+    }
   }, [])
 
   return (
@@ -66,6 +78,7 @@ export function SyncBadge({ compact = false }) {
         <RefreshCw size={14} className={s.busy ? 'animate-spin' : ''} />
         {!compact && (s.busy ? 'Syncing…' : 'Sync now')}
       </button>
+      <SyncOverlay open={!!progress} done={progress?.done} total={progress?.total} failed={progress?.failed} />
     </span>
   )
 }

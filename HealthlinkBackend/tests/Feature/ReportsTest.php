@@ -37,22 +37,22 @@ class ReportsTest extends TestCase {
         $this->rhm->clusters()->attach($this->barangay->cluster_id);
 
         $source = WaterSourceType::where('code', '1')->first();
-        $this->family = Family::create([
-            'family_name' => 'Report Family', 'purok' => 'Purok 1', 'calendar_year' => 2026,
+        $this->household = Household::create([
+            'household_no' => 'HH-RP', 'household_name' => 'Report Family', 'purok' => 'Purok 1', 'calendar_year' => 2026,
             'water_sanitation' => 'Improved', 'water_source_id' => $source->id,
             'barangay_id' => $this->barangay->id, 'cluster_id' => $this->barangay->cluster_id,
             'created_by' => $this->bhw->id,
         ]);
         $veg = \App\Models\EnvironmentalSanitationType::where('slug', 'vegetable-garden')->first();
         $salt = \App\Models\EnvironmentalSanitationType::where('slug', 'iodized-salt')->first();
-        $this->family->sanitationTypes()->attach([$veg->id, $salt->id]);
+        $this->household->sanitationTypes()->attach([$veg->id, $salt->id]);
 
-        $this->household = Household::create([
-            'family_id' => $this->family->id, 'household_no' => 'HH-RP', 'household_name' => 'Report HH', 'is_4ps' => true,
+        $this->family = Family::create([
+            'household_id' => $this->household->id, 'family_name' => 'Report HH', 'is_4ps' => true,
         ]);
         $mk2 = function ($name, $sex, $age, $rel, $head = false) {
             return Member::create([
-                'household_id' => $this->household->id, 'first_name' => $name, 'last_name' => 'Report',
+                'family_id' => $this->family->id, 'first_name' => $name, 'last_name' => 'Report',
                 'birth_date' => now()->subYears($age)->toDateString(), 'sex' => $sex,
                 'relationship' => $rel, 'civil_status' => 'Married', 'philhealth_id' => 'PH-' . $name, 'is_head' => $head,
             ]);
@@ -93,9 +93,10 @@ class ReportsTest extends TestCase {
             ['record_type' => 'member', 'record_id' => $this->husband->id],
             ['record_type' => 'member', 'record_id' => $this->child->id],
         ]);
+        // Family planning still needs its own batch; the deworming row became
+        // official with the household receipt and is not submitted separately.
         $run([
             ['record_type' => 'family_planning', 'record_id' => (int) FamilyPlanningRecord::where('member_id', $this->wife->id)->value('id')],
-            ['record_type' => 'deworming', 'record_id' => (int) DewormingRecord::where('member_id', $this->child->id)->value('id')],
         ]);
     }
 
@@ -109,11 +110,19 @@ class ReportsTest extends TestCase {
         return $i === false ? null : $i;
     }
 
-    public function test_catalogue_lists_all_five_reports(): void {
+    public function test_eligible_members_report_lists_the_official_dv_roster(): void {
+        $dew = $this->report('eligible_members', ['calendar_year' => 2026, 'service' => 'deworming'])->assertOk();
+        $this->assertTrue(collect($dew->json('data'))->contains(fn($r) => str_contains((string) $r['name'], 'Cara')));
+        $vit = $this->report('eligible_members', ['calendar_year' => 2026, 'service' => 'vitamin_a'])->assertOk();
+        // Cara is 6 years old, outside the 6-59 month Vitamin A window.
+        $this->assertFalse(collect($vit->json('data'))->contains(fn($r) => str_contains((string) $r['name'], 'Cara')));
+    }
+
+    public function test_catalogue_lists_all_reports(): void {
         $data = $this->actingAs($this->phn, 'sanctum')->getJson('/api/reports/surveys')->assertOk()->json('data');
-        $this->assertCount(5, $data);
+        $this->assertCount(6, $data);
         $this->assertEqualsCanonicalizing(
-            ['household', 'family_planning', 'wra', 'masterlist', 'deworming_vitamin_a'],
+            ['household', 'family_planning', 'wra', 'masterlist', 'deworming_vitamin_a', 'eligible_members'],
             collect($data)->pluck('key')->all()
         );
     }
@@ -129,7 +138,7 @@ class ReportsTest extends TestCase {
         $this->assertSame(1, $row['male']);
         $this->assertSame(2, $row['female']);
         $this->assertSame(3, $row['total_members']);
-        $this->assertSame(1, $row['households']);
+        $this->assertSame(1, $row['families']);
         // "With or without" across all eight features.
         $this->assertSame('With', $row['vegetable-garden']);
         $this->assertSame('With', $row['iodized-salt']);
@@ -137,10 +146,13 @@ class ReportsTest extends TestCase {
         $this->assertSame('Without', $row['compost']);
         $this->assertStringStartsWith('1 -', $row['water_source']);
 
-        foreach (['barangay', 'midwife', 'purok', 'vegetable-garden', 'herbal-garden', 'flower-garden',
+        foreach (['purok', 'vegetable-garden', 'herbal-garden', 'flower-garden',
             'blind-drainage', 'compost', 'trash-can', 'sanitary-toilet', 'iodized-salt', 'water_source'] as $k) {
             $this->assertNotNull($this->col($res, $k), "missing column {$k}");
         }
+        // Barangay and midwife live in the header, not as per-row columns.
+        $this->assertNull($this->col($res, 'barangay'));
+        $this->assertNull($this->col($res, 'midwife'));
     }
 
     public function test_family_planning_survey_links_husband_by_relationship(): void {
@@ -155,9 +167,8 @@ class ReportsTest extends TestCase {
         // Husband found as the male member whose relationship says so.
         $this->assertSame('Ben Report', $row['husband_name']);
         $this->assertSame(33, $row['husband_age']);
-        // Members carry no education column, so the husband's is blank until
-        // one is added — the column is kept because the survey asks for it.
-        $this->assertNull($row['husband_education']);
+        // Husband education is no longer part of the survey export.
+        $this->assertNull($this->col($res, 'husband_education'));
     }
 
     public function test_wra_survey_lists_women_15_to_49_with_fp_status(): void {
@@ -175,16 +186,43 @@ class ReportsTest extends TestCase {
         $this->assertSame('No', $ana['pregnant']);
     }
 
-    public function test_masterlist_reports_every_official_member(): void {
+    // The page's User / Non-user filter carries through to its export.
+    public function test_family_planning_and_wra_reports_filter_by_user_status(): void {
+        $this->assertCount(1, $this->report('family_planning', ['calendar_year' => 2026, 'status' => 'User'])->assertOk()->json('data'));
+        $this->assertCount(0, $this->report('family_planning', ['calendar_year' => 2026, 'status' => 'Non-user'])->assertOk()->json('data'));
+        $this->assertCount(1, $this->report('wra', ['calendar_year' => 2026, 'status' => 'User'])->assertOk()->json('data'));
+        $this->assertCount(0, $this->report('wra', ['calendar_year' => 2026, 'status' => 'Non-user'])->assertOk()->json('data'));
+        // Only the two real survey answers are accepted.
+        $this->report('family_planning', ['calendar_year' => 2026, 'status' => 'Whatever'])->assertStatus(422);
+    }
+
+    public function test_masterlist_reports_one_row_per_family(): void {
         $res = $this->report('masterlist', ['calendar_year' => 2026])->assertOk();
         $rows = collect($res->json('data'));
-        $this->assertCount(3, $rows);
-        $this->assertSame('PH-Ana', $rows->first()['philhealth']);
-        $this->assertSame('Report HH', $rows->first()['household']);
-        $this->assertSame('Yes', $rows->first()['is_4ps']);
-        $this->assertSame('Ana Report', $rows->first()['head_name']);
-        $this->assertSame(2026, $rows->first()['year']);
-        $this->assertNotNull($rows->firstWhere('fp', 'User'));
+        // One family row, not one row per member.
+        $this->assertCount(1, $rows);
+        $row = $rows->first();
+        // Demographics belong to the oldest member (Ben, 33), not the head.
+        $this->assertSame('PH-Ben', $row['philhealth']);
+        $this->assertSame(33, $row['age']);
+        $this->assertSame('Male', $row['sex']);
+        $this->assertSame('Husband', $row['relationship']);
+        // The family's FP summary comes from the member who is a User.
+        $this->assertSame('User', $row['status']);
+        $this->assertSame('Pills', $row['fp']);
+        $this->assertSame('Report HH', $row['household']);
+        $this->assertSame('Yes', $row['is_4ps']);
+        $this->assertSame(2026, $row['year']);
+
+        // Scope fields are printed once in the header, not repeated per column.
+        $res = $this->report('masterlist', ['calendar_year' => 2026])->assertOk();
+        foreach (['barangay', 'purok', 'bhw', 'midwife', 'year'] as $k) {
+            $this->assertNull($this->col($res, $k), "column {$k} should be in the header");
+        }
+        $meta = $res->json('meta');
+        $this->assertSame('All (city-wide)', $meta['barangay']);
+        $this->assertSame('All', $meta['purok']);
+        $this->assertArrayHasKey('midwife', $meta);
     }
 
     public function test_deworming_and_vitamin_a_report(): void {
@@ -199,18 +237,12 @@ class ReportsTest extends TestCase {
 
     // Exporting from /deworming must not hand over Vitamin A rows as well.
     public function test_deworming_report_can_be_narrowed_to_one_service(): void {
-        $vitId = (int) \App\Models\VitaminARecord::create([
+        \App\Models\VitaminARecord::create([
             'member_id' => $this->child->id, 'date_given' => now()->toDateString(),
             'quantity' => '1', 'calendar_year' => 2026, 'barangay_id' => $this->barangay->id,
-        ])->id;
-        // A service record only counts once it is inside a received batch.
-        $s = $this->actingAs($this->bhw, 'sanctum')->postJson('/api/submissions', [
-            'barangay_id' => $this->barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'vitamin_a', 'record_id' => $vitId]],
-        ])->assertCreated()->json('data');
-        foreach ([[$this->bhw, 'submit'], [$this->head, 'forward'], [$this->rhm, 'forward'], [$this->phn, 'receive']] as [$actor, $action]) {
-            $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => $action])->assertOk();
-        }
+        ]);
+        // The household is already PHN-received in setUp, so the Vitamin A row
+        // is official without a separate service submission.
 
         $both = collect($this->report('deworming_vitamin_a', ['calendar_year' => 2026])->json('data'));
         $this->assertEqualsCanonicalizing(['Deworming', 'Vitamin A'], $both->pluck('service')->all());
@@ -233,24 +265,27 @@ class ReportsTest extends TestCase {
     }
 
     public function test_reports_are_scoped_to_the_caller(): void {
-        // A second barangay's family, in the same cluster but nobody's assignment.
+        // A second barangay's household, in the same cluster but nobody's assignment.
         $other = Barangay::where('id', '!=', $this->barangay->id)->first();
-        $of = Family::create([
-            'family_name' => 'Elsewhere', 'purok' => 'P2', 'calendar_year' => 2026,
+        $otherBhw = User::factory()->create(['role_id' => Role::where('slug', 'bhw')->first()->id]);
+        $otherBhw->barangays()->attach($other->id, ['purok' => 'P2']);
+        $this->head->barangays()->attach($other->id, ['purok' => null]);
+        $of = Household::create([
+            'household_no' => 'HH-EL', 'household_name' => 'Elsewhere', 'purok' => 'P2', 'calendar_year' => 2026,
             'water_sanitation' => 'Natural', 'barangay_id' => $other->id,
             'cluster_id' => $other->cluster_id, 'created_by' => $this->bhw->id,
         ]);
-        $oh = Household::create(['family_id' => $of->id, 'household_no' => 'HH-EL', 'household_name' => 'Elsewhere HH']);
+        $oh = Family::create(['household_id' => $of->id, 'family_name' => 'Elsewhere HH']);
         $om = Member::create([
-            'household_id' => $oh->id, 'first_name' => 'Else', 'last_name' => 'Where',
+            'family_id' => $oh->id, 'first_name' => 'Else', 'last_name' => 'Where',
             'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female',
             'relationship' => 'Head', 'civil_status' => 'Single',
         ]);
-        $s = $this->actingAs($this->bhw, 'sanctum')->postJson('/api/submissions', [
+        $s = $this->actingAs($otherBhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $other->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $oh->id], ['record_type' => 'member', 'record_id' => $om->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $of->id], ['record_type' => 'member', 'record_id' => $om->id]],
         ])->assertCreated()->json('data');
-        foreach ([[$this->bhw, 'submit'], [$this->head, 'forward'], [$this->rhm, 'forward'], [$this->phn, 'receive']] as [$actor, $action]) {
+        foreach ([[$otherBhw, 'submit'], [$this->head, 'forward'], [$this->rhm, 'forward'], [$this->phn, 'receive']] as [$actor, $action]) {
             $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => $action])->assertOk();
         }
 
@@ -263,6 +298,35 @@ class ReportsTest extends TestCase {
         // Asking for the other barangay explicitly must not widen the BHW's scope.
         $still = collect($this->report('household', ['calendar_year' => 2026, 'barangay_ids' => $other->id], $this->bhw)->json('data'));
         $this->assertCount(0, $still, 'A BHW must not read another barangay by naming it.');
+
+        // PHN and RHM exports follow the barangay selected on the page instead
+        // of merging every barangay in scope.
+        $phnOne = collect($this->report('household', ['calendar_year' => 2026, 'barangay_ids' => $other->id], $this->phn)->json('data'));
+        $this->assertCount(1, $phnOne);
+        $this->assertSame($other->name, $phnOne->first()['barangay']);
+        $rhmOne = collect($this->report('household', ['calendar_year' => 2026, 'barangay_ids' => $this->barangay->id], $this->rhm)->json('data'));
+        $this->assertCount(1, $rhmOne);
+        $this->assertSame('Purok 1', $rhmOne->first()['purok']);
+        $this->assertCount(1, $this->report('masterlist', ['calendar_year' => 2026, 'barangay_ids' => $other->id], $this->phn)->json('data'));
+
+        // Two selected barangays become two sheets, never one merged table.
+        $this->actingAs($this->phn, 'sanctum');
+        $both = "barangay_ids={$this->barangay->id},{$other->id}";
+        $xlsx = $this->get("/api/reports/surveys/household/excel?calendar_year=2026&{$both}")->assertOk();
+        $base = $xlsx->baseResponse;
+        $content = $base instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse
+            ? (string) file_get_contents($base->getFile()->getPathname())
+            : (string) $base->getContent();
+        $tmp = tempnam(sys_get_temp_dir(), 'hlx') . '.xlsx';
+        file_put_contents($tmp, $content);
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($tmp) === true, 'Exported workbook is not a valid zip');
+        $sheets = 0;
+        while ($zip->locateName('xl/worksheets/sheet' . ($sheets + 1) . '.xml') !== false) $sheets++;
+        $zip->close();
+        @unlink($tmp);
+        $this->assertSame(2, $sheets);
+        $this->get("/api/reports/surveys/household/pdf?calendar_year=2026&{$both}")->assertOk();
     }
 
     // The header must describe the scope actually applied. Telling a BHW that
@@ -273,6 +337,7 @@ class ReportsTest extends TestCase {
         $this->assertSame($this->barangay->name, $bhwMeta['barangay']);
         $this->assertSame('Purok 1', $bhwMeta['purok']);
         $this->assertSame($this->bhw->name, $bhwMeta['bhw']);
+        $this->assertSame($this->rhm->name, $bhwMeta['midwife']);
 
         $headRes = $this->report('household', ['calendar_year' => 2026], $this->head);
         $this->assertSame(200, $headRes->status(), 'BHW Head report failed: ' . $headRes->getContent());
@@ -287,10 +352,12 @@ class ReportsTest extends TestCase {
         // Narrowing to one barangay names it.
         $rhmOne = $this->report('household', ['calendar_year' => 2026, 'barangay_ids' => $this->barangay->id], $this->rhm)->json('meta');
         $this->assertSame($this->barangay->name, $rhmOne['barangay']);
+        $this->assertSame($this->rhm->name, $rhmOne['midwife']);
 
         $phnMeta = $this->report('household', ['calendar_year' => 2026], $this->phn)->json('meta');
         $this->assertSame('All (city-wide)', $phnMeta['barangay']);
         $this->assertSame('All', $phnMeta['bhw']);
+        $this->assertSame('All', $phnMeta['midwife']);
 
         // An explicit filter wins and is named.
         $narrowRes = $this->report('household', ['calendar_year' => 2026, 'purok' => 'Purok 1'], $this->phn);

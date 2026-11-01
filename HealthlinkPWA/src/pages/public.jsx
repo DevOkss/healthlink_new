@@ -19,16 +19,16 @@ const STATS = [
 ]
 
 const FEATURES = [
-  { icon: WifiOff, tint: 'bg-lightprimary text-primary', title: 'Offline-first BHW workflows', text: 'Collect household and member data with no signal. Records queue in IndexedDB and sync when connectivity returns.' },
+  { icon: WifiOff, tint: 'bg-lightprimary text-primary', title: 'Offline-first BHW workflows', text: 'Collect household, family, and family-member data with no signal. Records queue in IndexedDB and sync when connectivity returns.' },
   { icon: GitBranch, tint: 'bg-lightsecondary text-sky-700', title: 'BHW → Head → RHM → PHN', text: 'Every submission is reviewed, returned, or forwarded with remarks. Only PHN-received records become official.' },
   { icon: BarChart3, tint: 'bg-violet-50 text-violet-700', title: 'Masterlist, analytics & reports', text: 'Calendar-year filtered coverage stats and Excel/PDF reports derived from finalized data — never a second manual database.' },
-  { icon: ShieldCheck, tint: 'bg-lightsuccess text-emerald-700', title: 'Single master record', text: 'One household/member record; deworming, Vitamin A, and family planning reference members instead of duplicating them.' },
+  { icon: ShieldCheck, tint: 'bg-lightsuccess text-emerald-700', title: 'Single master record', text: 'One household/family-member record; deworming, Vitamin A, and family planning reference family members instead of duplicating them.' },
   { icon: MapPin, tint: 'bg-lightwarning text-amber-700', title: 'Cluster · Barangay · Purok', text: 'Role-scoped access by organizational unit, with free-text purok assignments for BHWs.' },
   { icon: FileSpreadsheet, tint: 'bg-lighterror text-error', title: 'Excel & PDF reports', text: 'Consistent headers, totals, and metadata with filters for year, cluster, barangay, service, and date range.' },
 ]
 
 const STEPS = [
-  { icon: ClipboardCheck, title: 'BHW collects', text: 'Households, members & services — online or offline.' },
+  { icon: ClipboardCheck, title: 'BHW collects', text: 'Households, families, family members & services — online or offline.' },
   { icon: UserCheck, title: 'BHW Head reviews', text: 'Returns for correction or forwards to the RHM.' },
   { icon: Stethoscope, title: 'RHM validates', text: 'Clinical validation, then forward to the PHN.' },
   { icon: Award, title: 'PHN receives', text: 'Receipt seals the official record for reports.' },
@@ -64,7 +64,7 @@ export function LandingPage() {
             </h1>
             <p className="mt-4 max-w-lg leading-relaxed text-teal-50">
               Healthlink unifies BHWs, RHMs, and PHNs in Tangub City around a single
-              household/member master record, with offline collection, validated
+              household/family-member master record, with offline collection, validated
               submissions, and official analytics.
             </p>
             <div className="mt-7 flex flex-wrap gap-3">

@@ -75,35 +75,51 @@ class RecordsController extends Controller {
         // `members` rides along so the feed can report household size without
         // an N+1 (nested withCount is not supported for two-hop paths).
         $with = match ($type) {
-            'household' => ['family.barangay', 'members'],
-            'member' => ['household.family.barangay', 'household.members'],
-            default => ['member.household.family.barangay', 'member.household.members'],
+            'household' => ['barangay', 'cluster', 'sanitationTypes', 'families.members'],
+            'member' => ['family.household.barangay', 'family.household.sanitationTypes', 'family.household.families.members'],
+            default => ['member.family.household.barangay', 'member.family.household.sanitationTypes', 'member.family.household.families.members'],
         };
         $q = $class::query()->with($with);
         $f = $this->filters($user, $slug, $request);
 
-        // Path from the record up to its family, which is where barangay and
-        // cluster live. A member hangs off the household directly; a service
-        // record hangs off a member.
-        $toFamily = match ($type) {
-            'household' => 'family',
-            'member' => 'household.family',
-            default => 'member.household.family',
+        // Path from the record up to its household, which is where barangay and
+        // cluster live. A member hangs off a family; a service record hangs off
+        // a member.
+        $toHousehold = match ($type) {
+            'household' => null,
+            'member' => 'family.household',
+            default => 'member.family.household',
         };
 
         // The assignment clauses are unconditional, so an empty assignment
         // matches nothing rather than everything (ReportScope.php:105-106).
         if (in_array($slug, ['bhw', 'bhw-head'], true)) {
             $b = \App\Services\ScopeService::userBarangayIds($user);
-            $q->whereHas($toFamily, fn($x) => $x->whereIn('barangay_id', $b));
+            $toHousehold
+                ? $q->whereHas($toHousehold, fn($x) => $x->whereIn('barangay_id', $b))
+                : $q->whereIn('barangay_id', $b);
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $c = \App\Services\ScopeService::userClusterIds($user);
-            $q->whereHas($toFamily, fn($x) => $x->whereIn('cluster_id', $c));
+            $toHousehold
+                ? $q->whereHas($toHousehold, fn($x) => $x->whereIn('cluster_id', $c))
+                : $q->whereIn('cluster_id', $c);
         }
         // Explicit filters narrow further but never widen.
-        if ($f['barangayIds']) $q->whereHas($toFamily, fn($x) => $x->whereIn('barangay_id', $f['barangayIds']));
-        if ($f['clusterId']) $q->whereHas($toFamily, fn($x) => $x->where('cluster_id', $f['clusterId']));
-        if ($f['puroks']) $q->whereHas($toFamily, fn($x) => $x->whereIn('purok', $f['puroks']));
+        if ($f['barangayIds']) {
+            $toHousehold
+                ? $q->whereHas($toHousehold, fn($x) => $x->whereIn('barangay_id', $f['barangayIds']))
+                : $q->whereIn('barangay_id', $f['barangayIds']);
+        }
+        if ($f['clusterId']) {
+            $toHousehold
+                ? $q->whereHas($toHousehold, fn($x) => $x->where('cluster_id', $f['clusterId']))
+                : $q->where('cluster_id', $f['clusterId']);
+        }
+        if ($f['puroks']) {
+            $toHousehold
+                ? $q->whereHas($toHousehold, fn($x) => $x->whereIn('purok', $f['puroks']))
+                : $q->whereIn('purok', $f['puroks']);
+        }
 
         $rec = $q->find($id);
         if (!$rec) return response()->json(['message' => 'Record not found in your scope.'], 404);
@@ -146,6 +162,23 @@ class RecordsController extends Controller {
             foreach ($s->items as $it) $map[$it->record_type][] = $it->record_id;
         }
         foreach ($map as $k => $v) $map[$k] = array_values(array_unique($v));
+
+        // D/V no longer ride submissions: their official ids come from the
+        // received households in this caller's scope, including households
+        // reached through received member/family items.
+        $householdIds = $map['household'] ?? [];
+        $memberIds = $map['member'] ?? [];
+        $familyIds = $map['family'] ?? [];
+        if ($memberIds) {
+            $familyIds = array_merge($familyIds, \App\Models\Member::whereIn('id', $memberIds)->pluck('family_id')->all());
+        }
+        if ($familyIds) {
+            $householdIds = array_merge($householdIds,
+                \App\Models\Family::whereIn('id', array_values(array_unique($familyIds)))->pluck('household_id')->all());
+        }
+        $dv = \App\Services\OfficialServiceRecords::forHouseholds($householdIds);
+        $map['deworming'] = $dv['deworming'];
+        $map['vitamin_a'] = $dv['vitamin_a'];
         return $map;
     }
 
@@ -178,16 +211,17 @@ class RecordsController extends Controller {
         $f = $this->filters($user, $slug, $request);
 
         if ($type === 'household') {
-            $q = \App\Models\Household::query()->with(['family.barangay', 'members'])
+            $q = \App\Models\Household::query()->with(['barangay', 'cluster', 'sanitationTypes', 'families.members'])
                 ->whereIn('id', $ids)
                 ->when($f['from'], fn($w) => $w->whereDate('created_at', '>=', $f['from']))
                 ->when($f['to'], fn($w) => $w->whereDate('created_at', '<=', $f['to']))
-                ->when($f['barangayIds'], fn($w) => $w->whereHas('family', fn($x) => $x->whereIn('barangay_id', $f['barangayIds'])))
-                ->when($f['clusterId'], fn($w) => $w->whereHas('family', fn($x) => $x->where('cluster_id', $f['clusterId'])))
-                ->when($f['puroks'], fn($w) => $w->whereHas('family', fn($x) => $x->whereIn('purok', $f['puroks'])))
+                ->when($f['barangayIds'], fn($w) => $w->whereIn('barangay_id', $f['barangayIds']))
+                ->when($f['clusterId'], fn($w) => $w->where('cluster_id', $f['clusterId']))
+                ->when($f['puroks'], fn($w) => $w->whereIn('purok', $f['puroks']))
                 ->when($f['search'], fn($w) => $w->where(fn($x) => $x
                     ->where('household_name', 'like', "%{$f['search']}%")
                     ->orWhere('household_no', 'like', "%{$f['search']}%")
+                    ->orWhereHas('families', fn($fam) => $fam->where('family_name', 'like', "%{$f['search']}%"))
                     ->orWhereHas('members', fn($m) => $m
                         ->where('first_name', 'like', "%{$f['search']}%")
                         ->orWhere('last_name', 'like', "%{$f['search']}%"))))
@@ -197,14 +231,14 @@ class RecordsController extends Controller {
 
         $model = \App\Services\RecordPresenter::modelFor($type);
         $dateCol = $type === 'family_planning' ? 'created_at' : 'date_given';
-            $q = $model::with(['member.household.family.barangay', 'member.household.members'])
+            $q = $model::with(['member.family.household.barangay', 'member.family.household.sanitationTypes', 'member.family.household.families.members'])
             ->whereIn('id', $ids)
             ->when($f['from'], fn($w) => $w->whereDate($dateCol, '>=', $f['from']))
             ->when($f['to'], fn($w) => $w->whereDate($dateCol, '<=', $f['to']))
             ->when($f['barangayIds'], fn($w) => $w->whereIn('barangay_id', $f['barangayIds']))
             ->when($f['clusterId'], fn($w) => $w->where('cluster_id', $f['clusterId']))
             ->when($request->calendar_year, fn($w) => $w->where('calendar_year', $request->calendar_year))
-            ->when($f['puroks'], fn($w) => $w->whereHas('member.household.family', fn($x) => $x->whereIn('purok', $f['puroks'])))
+            ->when($f['puroks'], fn($w) => $w->whereHas('member.family.household', fn($x) => $x->whereIn('purok', $f['puroks'])))
             ->when($f['search'], fn($w) => $w->whereHas('member', fn($m) => $m
                 ->where('first_name', 'like', "%{$f['search']}%")
                 ->orWhere('last_name', 'like', "%{$f['search']}%")))
@@ -219,7 +253,8 @@ class RecordsController extends Controller {
     private function buildWra(array $received, $user, string $slug, Request $request): array {
         $memberIds = $received['member'] ?? [];
         if (!empty($received['household'])) {
-            $memberIds = array_merge($memberIds, Member::whereIn('household_id', $received['household'])->pluck('id')->toArray());
+            $familyIds = \App\Models\Family::whereIn('household_id', $received['household'])->pluck('id')->toArray();
+            $memberIds = array_merge($memberIds, Member::whereIn('family_id', $familyIds)->pluck('id')->toArray());
         }
         $memberIds = array_values(array_unique($memberIds));
         if (empty($memberIds)) return [];
@@ -232,7 +267,7 @@ class RecordsController extends Controller {
         // passes and members age in and out of the cohort.
         $upper = now()->subYears(10)->toDateString();
         $lower = now()->subYears(50)->toDateString();
-        $q = Member::with(['household.family.barangay', 'household.members'])
+        $q = Member::with(['family.household.barangay', 'family.household.sanitationTypes', 'family.household.families.members'])
             ->whereIn('id', $memberIds)
             ->where('sex', 'Female')
             ->whereNotNull('birth_date')
@@ -240,9 +275,9 @@ class RecordsController extends Controller {
             ->whereDate('birth_date', '>', $lower)
             ->when($f['from'], fn($w) => $w->whereDate('created_at', '>=', $f['from']))
             ->when($f['to'], fn($w) => $w->whereDate('created_at', '<=', $f['to']))
-            ->when($f['barangayIds'], fn($w) => $w->whereHas('household.family', fn($x) => $x->whereIn('barangay_id', $f['barangayIds'])))
-            ->when($f['clusterId'], fn($w) => $w->whereHas('household.family', fn($x) => $x->where('cluster_id', $f['clusterId'])))
-            ->when($f['puroks'], fn($w) => $w->whereHas('household.family', fn($x) => $x->whereIn('purok', $f['puroks'])))
+            ->when($f['barangayIds'], fn($w) => $w->whereHas('family.household', fn($x) => $x->whereIn('barangay_id', $f['barangayIds'])))
+            ->when($f['clusterId'], fn($w) => $w->whereHas('family.household', fn($x) => $x->where('cluster_id', $f['clusterId'])))
+            ->when($f['puroks'], fn($w) => $w->whereHas('family.household', fn($x) => $x->whereIn('purok', $f['puroks'])))
             ->when($f['search'], fn($w) => $w->where(fn($x) => $x
                 ->where('first_name', 'like', "%{$f['search']}%")
                 ->orWhere('last_name', 'like', "%{$f['search']}%")))

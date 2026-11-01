@@ -1,8 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import {
   Home, Users, ClipboardList, BadgeCheck, Network, MapPin,
-  UserCheck, Send, RotateCcw, BookOpen, Hourglass, LayoutDashboard,
-  CloudOff, RefreshCw,
+  UserCheck, Send, RotateCcw, Hourglass, LayoutDashboard,
+  CloudOff, RefreshCw, Syringe, Pill, HeartHandshake, Venus,
 } from 'lucide-react'
 import api from '../services/api'
 import { PageHeader, StatCard, Badge, Card, Spinner, Updating, Button } from '../components/ui/ui'
@@ -38,7 +38,7 @@ function useOffline() {
   return offline
 }
 
-function AdminDashboard({ data }) {
+function AdminDashboard({ data, analytics }) {
   const t = data?.totals || {}
   return (
     <>
@@ -52,12 +52,13 @@ function AdminDashboard({ data }) {
         <StatCard label="Clusters" value={data?.clusters ?? '—'} icon={Network} tint="bg-lightprimary text-primary" />
         <StatCard label="Barangays" value={data?.barangays ?? '—'} icon={MapPin} tint="bg-lightsecondary text-sky-700" />
         <StatCard label="Pending submissions" value={data?.pendingSubmissions ?? '—'} icon={Hourglass} tint="bg-lightwarning text-amber-700" />
+        <CoverageCards a={analytics} />
       </div>
     </>
   )
 }
 
-function BhwDashboard({ data, offline }) {
+function BhwDashboard({ data, offline, analytics }) {
   const r = data?.records || {}
   const assignment = (data?.assignment?.barangays || []).map((b) => `${b.name}${b.pivot?.purok ? ` · ${b.pivot.purok}` : ''}`).join('; ')
   return (
@@ -67,20 +68,20 @@ function BhwDashboard({ data, offline }) {
         <p className="mt-1 font-medium text-slate-900">{assignment || (data?.assignment?.puroks || []).join(', ') || '—'}</p>
       </Card>
       <div className="mt-6 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Households" value={data?.households ?? '—'} icon={Home} tint="bg-lightprimary text-primary" />
-        <StatCard label="Members" value={data?.members ?? '—'} icon={Users} tint="bg-lightsecondary text-sky-700" />
+        <StatCard label="Families" value={data?.households ?? '—'} icon={Home} tint="bg-lightprimary text-primary" />
         <StatCard label="Draft records" value={r.draft ?? 0} icon={ClipboardList} tint="bg-slate-100 text-slate-600" />
         <StatCard label="Pending review" value={r.submitted ?? 0} icon={Hourglass} tint="bg-lightwarning text-amber-700" />
         <StatCard label="Returned" value={r.returned ?? 0} icon={RotateCcw} tint="bg-lighterror text-error" />
         <StatCard label="Approved" value={r.approved ?? 0} icon={BadgeCheck} tint="bg-lightsuccess text-emerald-700" />
         <StatCard label="Unsynchronized records" value={offline.pending} icon={Send} tint="bg-lightwarning text-amber-700" />
         <StatCard label="Last synchronization" value={offline.last ? new Date(offline.last).toLocaleDateString() : 'Never'} hint={offline.last ? new Date(offline.last).toLocaleTimeString() : ''} icon={BadgeCheck} tint="bg-lightprimary text-primary" />
+        <CoverageCards a={analytics} skip={['households']} />
       </div>
     </>
   )
 }
 
-function BhwHeadDashboard({ data }) {
+function BhwHeadDashboard({ data, analytics }) {
   const s = data?.submissions || {}
   return (
     <>
@@ -89,6 +90,7 @@ function BhwHeadDashboard({ data }) {
         <StatCard label="Pending submissions" value={s.pending ?? 0} icon={Hourglass} tint="bg-lightwarning text-amber-700" />
         <StatCard label="Returned" value={s.returned ?? 0} icon={RotateCcw} tint="bg-lighterror text-error" />
         <StatCard label="Approved" value={s.approved ?? 0} icon={BadgeCheck} tint="bg-lightsuccess text-emerald-700" />
+        <CoverageCards a={analytics} />
       </div>
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <div>
@@ -109,7 +111,7 @@ function BhwHeadDashboard({ data }) {
             emptyTitle="No barangay data"
             columns={[
               { key: 'name', label: 'Barangay' },
-              { key: 'families_count', label: 'Families' },
+              { key: 'families_count', label: 'Households' },
             ]}
             rows={data?.barangayStats || []}
           />
@@ -119,7 +121,7 @@ function BhwHeadDashboard({ data }) {
   )
 }
 
-function RhmDashboard({ data, isHead }) {
+function RhmDashboard({ data, isHead, analytics }) {
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
@@ -127,6 +129,7 @@ function RhmDashboard({ data, isHead }) {
         <StatCard label="Returned" value={data?.returned ?? 0} icon={RotateCcw} tint="bg-lighterror text-error" />
         <StatCard label="Approved" value={data?.approved ?? 0} icon={BadgeCheck} tint="bg-lightsuccess text-emerald-700" />
         <StatCard label="Forwarded to PHN" value={data?.forwardedToPhn ?? 0} icon={Send} tint="bg-lightsecondary text-sky-700" />
+        <CoverageCards a={analytics} />
       </div>
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <div>
@@ -159,12 +162,12 @@ function RhmDashboard({ data, isHead }) {
   )
 }
 
-function PhnDashboard({ data }) {
+function PhnDashboard({ data, analytics }) {
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
         <StatCard label="Received submissions" value={data?.receivedSubmissions ?? 0} icon={ClipboardList} tint="bg-lightsuccess text-emerald-700" />
-        <StatCard label="Official masterlist members" value={data?.officialMembers ?? 0} icon={BookOpen} tint="bg-lightprimary text-primary" />
+        <CoverageCards a={analytics} />
       </div>
       <h3 className="card-title mb-3 mt-6">Recently received</h3>
       <DataTable
@@ -181,6 +184,24 @@ function PhnDashboard({ data }) {
   )
 }
 
+// Coverage cards merged into the role dashboards. Each role skips the figures
+// it already renders, so no number appears twice on the page.
+function CoverageCards({ a, skip = [] }) {
+  const items = [
+    ['households', 'Households', a?.households, Home, 'bg-lightprimary text-primary'],
+    ['members', 'People in Barangay', a?.members, Users, 'bg-lightsecondary text-sky-700'],
+    ['deworming', 'Deworming Eligible', a?.deworming_eligible, Syringe, 'bg-violet-50 text-violet-700'],
+    ['vitamin_a', 'Vitamin A Eligible', a?.vitamin_a_eligible, Pill, 'bg-lightwarning text-amber-700'],
+    ['wra', 'WRA', a?.wra, Venus, 'bg-amber-50 text-amber-700'],
+    ['family_planning', 'Family Planning', a?.family_planning, HeartHandshake, 'bg-lightsuccess text-emerald-700'],
+  ]
+  return items
+    .filter(([key]) => !skip.includes(key))
+    .map(([key, label, value, Icon, tint]) => (
+      <StatCard key={key} label={label} value={value ?? '—'} icon={Icon} tint={tint} />
+    ))
+}
+
 export function DashboardPage() {
   const { user } = useAuth()
   const slug = roleSlug(user)
@@ -189,6 +210,12 @@ export function DashboardPage() {
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['dashboard', year],
     queryFn: async () => (await api.get('/dashboard', { params: { calendar_year: year } })).data.data,
+    retry: false,
+  })
+  // Coverage figures formerly on /analytics, merged into each role's cards.
+  const { data: analytics } = useQuery({
+    queryKey: ['analytics-summary', year],
+    queryFn: async () => (await api.get('/analytics/summary', { params: { calendar_year: year } })).data.data,
     retry: false,
   })
   const firstName = user?.name?.split(' ')[0] || 'ka-health'
@@ -212,11 +239,11 @@ export function DashboardPage() {
           <Button size="sm" className="mx-auto mt-4" onClick={() => refetch()}><RefreshCw size={15} /> Try again</Button>
         </div>
       )}
-      {!isLoading && !isError && slug === 'admin' && <AdminDashboard data={data} />}
-      {!isLoading && !isError && slug === 'bhw' && <BhwDashboard data={data} offline={offline} />}
-      {!isLoading && !isError && slug === 'bhw-head' && <BhwHeadDashboard data={data} />}
-      {!isLoading && !isError && (slug === 'rhm' || slug === 'rhm-head') && <RhmDashboard data={data} isHead={slug === 'rhm-head'} />}
-      {!isLoading && !isError && slug === 'phn' && <PhnDashboard data={data} />}
+      {!isLoading && !isError && slug === 'admin' && <AdminDashboard data={data} analytics={analytics} />}
+      {!isLoading && !isError && slug === 'bhw' && <BhwDashboard data={data} offline={offline} analytics={analytics} />}
+      {!isLoading && !isError && slug === 'bhw-head' && <BhwHeadDashboard data={data} analytics={analytics} />}
+      {!isLoading && !isError && (slug === 'rhm' || slug === 'rhm-head') && <RhmDashboard data={data} isHead={slug === 'rhm-head'} analytics={analytics} />}
+      {!isLoading && !isError && slug === 'phn' && <PhnDashboard data={data} analytics={analytics} />}
     </div>
   )
 }

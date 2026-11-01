@@ -1,15 +1,17 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { Send, Eye } from 'lucide-react'
 import api from '../../services/api'
+import { useAuth } from '../../services/auth'
+import { roleSlug } from '../../lib/role'
 import { PageHeader, Button, Badge, Card, Spinner, Updating } from '../../components/ui/ui'
+import { MultiSelect } from '../../components/ui/MultiSelect'
 import { DataTable } from '../../components/tables/DataTable'
-import { ExportButton } from '../../components/reports/ExportButton'
+import { GenerateReportButton } from '../../components/reports/GenerateReportButton'
 import { Modal } from '../../components/modals/Modal'
 import { useModal } from '../../components/modals/useModal'
 import { inputCls } from '../../lib/form'
-import { formatDate } from '../../lib/format'
+import { formatAge, formatDate } from '../../lib/format'
 import { pendingPayloads, allRows } from '../../services/db'
 import { roundFromDate } from '../../lib/preload'
 import { isNetDown } from '../../lib/net'
@@ -18,34 +20,35 @@ import { useToast } from '../../components/ui/Toaster'
 const memberCell = (r) => (
   <span>{r.member ? `${r.member.first_name || ''} ${r.member.last_name || ''}` : (r.member_label || `#${r.member_id}`)} {r._queued && <Badge tone="amber" className="ml-1">Queued</Badge>}</span>
 )
+// Round 1 is January–June, round 2 July–December.
+const periodLabel = (r) => (Number(r.round ?? roundFromDate(r.date_given)) === 2 ? 'July - December' : 'January - June')
 
 const CONFIG = {
   deworming: {
-    // R7 end-state (designs/dv-eligibility-lists.md §10): the D/V workflow
-    // starts at the eligibility list, so the note points there. The criteria
-    // sentence itself stays true and is unchanged.
-    title: 'Deworming', note: (<>Eligible: 1–19 years old, every 6 months. Shows PHN-received records only.{' '}<Link to="/eligibility" className="text-primary underline-offset-2 hover:underline">Who's eligible?</Link></>),
+    // The page lists the PHN-received doses; eligibility is re-checked at read
+    // time, so an ineligible member never appears here.
+    title: 'Deworming', note: 'Eligible: 1–19 years old, every 6 months. Shows PHN-received records only.',
     typeLabel: 'deworming',
     columns: [
-      { key: 'member', label: 'Member', render: memberCell },
+      { key: 'member', label: 'Family Member', render: memberCell },
 { key: 'date_given', label: 'Date given', render: (r) => formatDate(r.date_given) }, { key: 'deworming_type', label: 'Type' },
-    { key: 'quantity', label: 'Qty' }, { key: 'round', label: 'Round', render: (r) => `${r.round ?? roundFromDate(r.date_given)}nd` }, { key: 'calendar_year', label: 'Year' },
+    { key: 'quantity', label: 'Qty' }, { key: 'round', label: 'Period', render: (r) => periodLabel(r) }, { key: 'calendar_year', label: 'Year' },
     ],
   },
   vitamin_a: {
-    title: 'Vitamin A', note: (<>Eligible: 6–59 months old, every 6 months. Shows PHN-received records only.{' '}<Link to="/eligibility" className="text-primary underline-offset-2 hover:underline">Who's eligible?</Link></>),
+    title: 'Vitamin A', note: 'Eligible: 6–59 months old, every 6 months. Shows PHN-received records only.',
     typeLabel: 'vitamin_a',
     columns: [
-      { key: 'member', label: 'Child', render: memberCell },
+      { key: 'member', label: 'Family Member', render: memberCell },
       { key: 'date_given', label: 'Date given', render: (r) => formatDate(r.date_given) }, { key: 'quantity', label: 'Qty' },
-    { key: 'round', label: 'Round', render: (r) => `${r.round ?? roundFromDate(r.date_given)}nd` }, { key: 'calendar_year', label: 'Year' },
+    { key: 'round', label: 'Period', render: (r) => periodLabel(r) }, { key: 'calendar_year', label: 'Year' },
     ],
   },
   family_planning: {
-    title: 'Family Planning', note: 'Eligible: women 15+ years old, annual record. Records are collected on the Data Collection page.',
+    title: 'Family Planning', note: 'Eligible: women 15+ years old, annual record. Received by PHN lists locked surveys; collect or correct surveys on the Data Collection page.',
     typeLabel: 'family_planning',
     columns: [
-      { key: 'member', label: 'Member', render: memberCell },
+      { key: 'member', label: 'Family Member', render: memberCell },
       { key: 'status', label: 'Status', render: (r) => <Badge tone={r.status === 'User' ? 'green' : 'slate'}>{r.status}</Badge> },
       { key: 'is_pregnant', label: 'Pregnant', render: (r) => (r.is_pregnant ? 'Yes' : 'No') },
       { key: 'method_used', label: 'Method' }, { key: 'calendar_year', label: 'Year' },
@@ -68,66 +71,64 @@ async function submitTransition(id, remarks) {
   }
 }
 
-// Service records browser (BHW).
-// - Deworming and Vitamin A: manual dose entry is closed (R7) — the D/V
-//   workflow starts at the eligibility list (/eligibility), and doses are
-//   shown here only once received: one read-only list, the same for every
-//   role, with no collection or submit path from this page.
-// - Family planning keeps its two-tab flow: Submitted = the FP records the
-//   server returns for this account (read-only; official=1 is a documented
-//   no-op for FP, so rows may predate PHN receipt and carry no "Official"
-//   badge); Ready to Submit = synced records whose household data is official,
-//   submittable as batches. A record can only be submitted once its household
-//   is officially received. Collection (with eligibility checks) lives on
-//   Data Collection.
+// Service records browser.
+// - Deworming and Vitamin A: PHN-supplied and read-only. The list is the
+//   PHN-received doses for eligible members, with calendar-year, half-year and
+//   name filters; every role sees the same list.
+// - Family planning keeps its two-tab flow for the BHW: Received by PHN = the
+//   surveys the PHN has received (read-only and locked); Ready to Submit =
+//   synced records whose household data is official, submittable as batches.
+//   Reviewing roles only get the received list. Collection and corrections
+//   (with eligibility checks) live on Data Collection.
 export function ServicePage({ type, icon: Icon }) {
   const cfg = CONFIG[type]
-  // PHN-only types read received data and nothing else; family planning is
-  // the only service still collected and submitted from this page.
+  // PHN-only types read received data and nothing else. Family planning keeps
+  // its Ready-to-submit tab, but its received list is gated the same way.
   const phnReceivedOnly = type === 'deworming' || type === 'vitamin_a'
   const qc = useQueryClient()
   const toast = useToast()
-  const [tab, setTab] = useState(phnReceivedOnly ? 'submitted' : 'ready')
+  const { user } = useAuth()
+  // Only the BHW originates submissions; every other role reads these pages.
+  const canSubmit = roleSlug(user) === 'bhw'
+  // RHM and PHN read records from several barangays at once.
+  const canFilterBarangays = ['rhm', 'rhm-head', 'phn'].includes(roleSlug(user))
+  // Reviewers triage family planning by barangay; the BHW only ever sees their own.
+  const showsBarangay = canFilterBarangays
+  const [tab, setTab] = useState(canSubmit && !phnReceivedOnly ? 'ready' : 'received')
   const [year, setYear] = useState(new Date().getFullYear())
-  const [armAll, setArmAll] = useState(false)
+  const [barangayIds, setBarangayIds] = useState([])
+  const [fpStatus, setFpStatus] = useState('')
+  const [search, setSearch] = useState('')
   const detailModal = useModal()
-  const [detail, setDetail] = useState(null) // service record (submitted, ready, or queued)
+  const [detail, setDetail] = useState(null) // service record (received, ready, or queued)
+  // Ready-to-submit selection: each selected FP record becomes its own
+  // submission, so the BHW Head queue lists them individually.
+  const [selected, setSelected] = useState(() => new Set())
   const yearOptions = [new Date().getFullYear() + 1, new Date().getFullYear(), new Date().getFullYear() - 1, new Date().getFullYear() - 2]
 
-  // Deworming and Vitamin A are semiannual, so each round is submitted as its own
-// batch. Family planning is an annual record and has no round, so the filter
-// only appears for the two semiannual services.
+  // Deworming and Vitamin A are semiannual, so each half-year is its own
+  // period. Family planning is an annual record and has no round.
 const isSemiannual = type === 'deworming' || type === 'vitamin_a'
 const [round, setRound] = useState('')
-// Dose-date range (date_given) for the two semiannual services. Either bound
-// alone is legal; the backend treats both as inclusive.
-const [dateFrom, setDateFrom] = useState('')
-const [dateTo, setDateTo] = useState('')
 
-// The dates ride in the query keys below as well as in the request: changing
-// only a date must start a new fetch, not serve the previous dates' cache. An
-// empty bound is omitted rather than sent as '' — the round param's pattern.
-// staleTime: 0 keeps both lists fresh on every (re)entry — including the
-// revert case: switching back to a previously-fetched key within the global
-// staleTime (providers.jsx:7, 30s) otherwise serves that key's cached list
-// with no refetch (N7). react-query's key-change fetch decision
-// (queryObserver.js shouldFetchOptionally) is gated on staleness and ignores
-// refetchOnMount, so the fix is a per-query staleTime; the global QueryClient
-// default is untouched.
-const baseParams = { type, calendar_year: year || undefined, per_page: 100, ...(round ? { round } : {}), ...(dateFrom ? { date_from: dateFrom } : {}), ...(dateTo ? { date_to: dateTo } : {}) }
-const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: subError, refetch: refetchSub } = useQuery({
-    queryKey: ['service-official', type, year, round, dateFrom, dateTo],
+// The search rides in the query keys below as well as in the request: changing
+// only a term must start a new fetch. An empty term is omitted rather than
+// sent as ''. staleTime: 0 keeps both lists fresh on every (re)entry.
+const { data: barangays } = useQuery({ queryKey: ['barangays'], queryFn: async () => (await api.get('/barangays')).data.data })
+const baseParams = { type, calendar_year: year || undefined, per_page: 100, ...(round ? { round } : {}), ...(search ? { search } : {}), ...(barangayIds.length ? { barangay_ids: barangayIds } : {}), ...(type === 'family_planning' && fpStatus ? { status: fpStatus } : {}) }
+// official=1 is the PHN-received gate. For family planning the backend also
+// applies it to the BHW, so the Received by PHN tab lists locked surveys only.
+const { data: received, isLoading: recLoading, isFetching: recFetching, error: recError, refetch: refetchReceived } = useQuery({
+    queryKey: ['service-official', type, year, round, search, barangayIds.join(','), fpStatus],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, official: 1 } })).data.data,
-    enabled: tab === 'submitted',
+    enabled: tab === 'received',
     staleTime: 0,
   })
-  // Ready-to-submit exists only for family planning now: the ?submittable
-  // request is never issued for the two PHN-only types (whose submittable set
-  // is empty server-side anyway).
+  // Ready-to-submit exists only for family planning and only for the BHW.
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
-    queryKey: ['service-ready', type, year, round, dateFrom, dateTo],
+    queryKey: ['service-ready', type, year, round, search, barangayIds.join(','), fpStatus],
     queryFn: async () => (await api.get('/deworming', { params: { ...baseParams, submittable: 1 } })).data.data,
-    enabled: !phnReceivedOnly && tab === 'ready',
+    enabled: canSubmit && !phnReceivedOnly && tab === 'ready',
     staleTime: 0,
   })
   // On-device queued rows stay visible on the Ready tab.
@@ -159,84 +160,72 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
     is_pregnant: d.isPregnant, method_used: d.methodUsed, _cached: true,
   }))
   const readyRows = isNetDown(isError) ? [...(localRows || []), ...cachedSvcRows] : [...(localRows || []), ...(data || [])]
+  const selectable = (r) => !r._queued && r.barangay_id != null && r.id != null
+  const selectableRows = (readyRows || []).filter(selectable)
+  const selectedRows = selectableRows.filter((r) => selected.has(r.id))
+  const allSelected = selectableRows.length > 0 && selectableRows.every((r) => selected.has(r.id))
+  const toggleSelected = (id) => setSelected((prev) => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
+  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(selectableRows.map((r) => r.id)))
 
   const submitMutation = useMutation({
-    mutationFn: async ({ label, rows }) => {
-      const first = rows[0]
-      if (!first?.barangay_id && !first?.member) throw new Error('Missing barangay for submission.')
-      const items = rows.map((r) => ({ record_type: type, record_id: r.id }))
-
-      // Same lookup-before-create the Households submit uses (T4b/F1b): if
-      // these records already sit in one of my returned/rejected/draft
-      // submissions, resubmit THAT instead of creating a second row. A submit
-      // refused by the next-desk guard leaves the just-created draft saved,
-      // and a retry that creates again would mint a duplicate batch once the
-      // desk is staffed — resume it instead.
+    // One submission per selected record: the BHW Head queue lists each FP
+    // survey individually instead of collapsing a bulk pick into one batch.
+    mutationFn: async (rows) => {
+      // Same lookup-before-create the Households submit uses: if a record is
+      // already sitting in one of my returned/rejected/draft submissions,
+      // resubmit THAT instead of creating a second row.
       const open = (await api.get('/submissions', {
         params: { status: 'returned,rejected,draft', per_page: 200 },
       })).data.data || []
-      const ids = new Set(rows.map((r) => r.id))
-      const existing = open.find((s) => (s.items || []).some((i) => i.record_type === type && ids.has(i.record_id)))
-      if (existing) {
-        await submitTransition(existing.id, 'Updated after review.')
-        return { label, count: rows.length, resubmitted: true }
+      let sent = 0, resubmitted = 0, failed = 0, refusedDraft = false
+      let firstError = ''
+      for (const r of rows) {
+        try {
+          const existing = open.find((s) => (s.items || []).some((i) => i.record_type === type && i.record_id === r.id))
+          if (existing) {
+            await submitTransition(existing.id, 'Updated after review.')
+            resubmitted++
+            continue
+          }
+          const sub = (await api.post('/submissions', {
+            barangay_id: r.barangay_id,
+            calendar_year: +(r.calendar_year || year || new Date().getFullYear()),
+            submission_type: type,
+            items: [{ record_type: type, record_id: r.id }],
+          })).data.data
+          await submitTransition(sub.id)
+          sent++
+        } catch (e) {
+          failed++
+          if (e.transitionRefused) refusedDraft = true
+          if (!firstError) firstError = e.response?.data?.message || e.message || ''
+        }
       }
-
-      const sub = (await api.post('/submissions', {
-        barangay_id: first.barangay_id,
-        calendar_year: +(first.calendar_year || year || new Date().getFullYear()),
-        submission_type: cfg.typeLabel,
-        items,
-      })).data.data
-      await submitTransition(sub.id)
-      return { label, count: rows.length, resubmitted: false }
+      return { sent, resubmitted, failed, refusedDraft, firstError }
     },
-    onSuccess: ({ label, count }) => {
+    onSuccess: ({ sent, resubmitted, failed, refusedDraft, firstError }) => {
       qc.invalidateQueries({ queryKey: ['service-ready'] })
       qc.invalidateQueries({ queryKey: ['submissions'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
-      setArmAll(false)
-      toast.success(`${label} submitted (${count} record${count === 1 ? '' : 's'}) — sent to BHW Head.`)
-    },
-    onError: (e) => {
-      setArmAll(false)
-      const msg = e.response?.data?.message || e.message || 'Submit failed.'
-      // Longer duration (T4b/F2): these refusals block the workflow and carry
-      // guidance worth reading — every other toast keeps the 4.5s default.
-      toast.error(
-        e.transitionRefused
-          ? `${msg} Your draft is saved — you can submit it from Submissions once the account exists.`
-          : msg,
-        8000,
-      )
-    },
-  })
-
-  const submitAll = () => {
-    if (!armAll) {
-      setArmAll(true)
-      setTimeout(() => setArmAll(false), 4000)
-      return
-    }
-    const rows = (readyRows || []).filter((r) => !r._queued && r.barangay_id)
-    if (rows.length === 0) { toast.info('Nothing ready to submit.'); return }
-    // One submission per barangay (submissions are barangay-scoped).
-    const byBarangay = new Map()
-    for (const r of rows) {
-      if (!byBarangay.has(r.barangay_id)) byBarangay.set(r.barangay_id, [])
-      byBarangay.get(r.barangay_id).push(r)
-    }
-    ;(async () => {
-      let n = 0
-      for (const hhs of byBarangay.values()) {
-        try {
-          await submitMutation.mutateAsync({ label: 'Bulk submission', rows: hhs })
-          n++
-        } catch { /* per-batch error already toasted */ }
+      setSelected(new Set())
+      const total = sent + resubmitted
+      if (failed > 0) {
+        toast.error(
+          `${total} submitted, ${failed} failed.${firstError ? ` ${firstError}` : ''}`
+            + (refusedDraft ? ' The drafts are saved — you can submit them from Submissions once the desk is staffed.' : ''),
+          8000,
+        )
+      } else {
+        toast.success(`${total} family planning submission${total === 1 ? '' : 's'} sent to BHW Head individually${resubmitted ? ` (${resubmitted} resubmitted)` : ''}.`)
       }
-      if (n > 1) toast.success(`${n} submissions sent to BHW Head.`)
-    })()
-  }
+    },
+    onError: (e) => toast.error(e.response?.data?.message || e.message || 'Submit failed.'),
+  })
 
   return (
     <div>
@@ -245,62 +234,75 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
         subtitle={cfg.note}
         icon={Icon}
         crumbs={`Home / ${cfg.title}`}
-        actions={<ExportButton report={type === 'family_planning' ? 'family_planning' : 'deworming_vitamin_a'} service={type === 'family_planning' ? undefined : type} params={{ calendar_year: year || undefined, ...(round ? { round } : {}) }} label="Export" />}
+        actions={<GenerateReportButton
+          kind={type}
+          defaultYear={year}
+          defaultBarangayIds={barangayIds}
+          defaultStatus={fpStatus}
+          defaultPeriod={round}
+        />}
       />
       <Card><div className="flex flex-wrap items-center gap-2 text-sm">
         <select className={inputCls} style={{ maxWidth: 140 }} value={year} onChange={(e) => setYear(e.target.value)} aria-label="Calendar year">
           <option value="">All years</option>
           {yearOptions.map((y) => <option key={y} value={y}>{y}</option>)}
         </select>
-        {isSemiannual && (
+        {canFilterBarangays && (
+          <MultiSelect
+            options={(barangays || []).map((b) => ({ id: b.id, label: b.name }))}
+            value={barangayIds}
+            onChange={setBarangayIds}
+            allLabel="All barangays"
+            ariaLabel="Filter by barangay"
+            maxWidth={220}
+            searchable
+          />
+        )}
+        {type === 'family_planning' && (
           <select
             className={inputCls}
             style={{ maxWidth: 160 }}
-            value={round}
-            onChange={(e) => setRound(e.target.value)}
-            aria-label="Round"
+            value={fpStatus}
+            onChange={(e) => setFpStatus(e.target.value)}
+            aria-label="Family planning status"
           >
-            <option value="">All rounds</option>
-            <option value="1">1st Round</option>
-            <option value="2">2nd Round</option>
+            <option value="">All statuses</option>
+            <option value="User">User</option>
+            <option value="Non-user">Non-user</option>
           </select>
         )}
         {isSemiannual && (
-          <>
-            <label className="flex items-center gap-1.5 text-bodytext">
-              <span>From</span>
-              <input
-                className={inputCls}
-                style={{ maxWidth: 160 }}
-                type="date"
-                value={dateFrom}
-                max={dateTo || undefined}
-                onChange={(e) => setDateFrom(e.target.value)}
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-bodytext">
-              <span>To</span>
-              <input
-                className={inputCls}
-                style={{ maxWidth: 160 }}
-                type="date"
-                value={dateTo}
-                min={dateFrom || undefined}
-                onChange={(e) => setDateTo(e.target.value)}
-              />
-            </label>
-          </>
+          <select
+            className={inputCls}
+            style={{ maxWidth: 180 }}
+            value={round}
+            onChange={(e) => setRound(e.target.value)}
+            aria-label="Period"
+          >
+            <option value="">Both periods</option>
+            <option value="1">January - June</option>
+            <option value="2">July - December</option>
+          </select>
         )}
+        {isSemiannual && (
+          <input
+            className={inputCls}
+            style={{ maxWidth: 240 }}
+            placeholder="Search family member…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search family member"
+          />
+        )}
+        <span className="ml-auto"><Updating fetching={tab === 'received' ? (!recLoading && recFetching) : (!isLoading && isFetching)} /></span>
       </div></Card>
 
-      {!phnReceivedOnly && (
+      {!phnReceivedOnly && canSubmit && (
         <div className="mt-3 flex gap-2">
           {[
-            // This tab row only renders for family planning (the !phnReceivedOnly
-            // guard above): official=1 is a documented no-op for FP server-side,
-            // so the submitted list is not PHN-received-only — the label must
-            // not claim "Official" (N9).
-            { key: 'submitted', label: 'Submitted' },
+            // This tab row only renders for the BHW's family-planning flow;
+            // reviewers see the read-only received list below.
+            { key: 'received', label: 'Received by PHN' },
             { key: 'ready', label: 'Ready to Submit' },
           ].map((t) => (
             <button
@@ -311,45 +313,51 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
               {t.label}
             </button>
           ))}
-          <span className="ml-auto"><Updating fetching={tab === 'submitted' ? (!subLoading && subFetching) : (!isLoading && isFetching)} /></span>
         </div>
       )}
 
-      {tab === 'submitted' && (
+      {tab === 'received' && (
         <div className="mt-3">
           {/* Same error-surface pattern as the ready tab below: when the query
               has settled with an error, show it instead of the table. The
               server's message (e.g. a 422 for a reversed date range) is the
               actionable part; network failures keep the offline copy. */}
-          {!subLoading && subError && (
+          {!recLoading && recError && (
             <div className="rounded-xl border border-ld bg-white p-10 text-center">
               <p className="font-medium text-slate-800">Could not load records</p>
               <p className="mx-auto mt-1 max-w-sm text-sm text-bodytext">
-                {subError?.response?.data?.message
+                {recError?.response?.data?.message
                   || (!navigator.onLine
                     ? 'You appear to be offline. Reconnect and try again — anything you saved is queued on this device.'
                     : 'The server could not be reached. Your queued records are safe on this device.')}
               </p>
-              <Button size="sm" className="mx-auto mt-4" onClick={() => refetchSub()}>Try again</Button>
+              <Button size="sm" className="mx-auto mt-4" onClick={() => refetchReceived()}>Try again</Button>
             </div>
           )}
-          {(subLoading || !subError) && (
+          {(recLoading || !recError) && (
             <DataTable
-              loading={subLoading}
-              emptyTitle={phnReceivedOnly
-                ? `No PHN-received ${cfg.title.toLowerCase()} records yet. Records appear here once the PHN has received them.`
-                : `No ${cfg.title.toLowerCase()} records yet. Records are collected on the Data Collection page.`}
+              loading={recLoading}
+              emptyTitle={`No ${cfg.title.toLowerCase()} records received by the PHN yet.${type === 'family_planning' ? ' Collect surveys on the Data Collection page.' : ''}`}
               columns={[
-                ...cfg.columns,
-                // The "Official" badge is only honest for the PHN-only types:
-                // their rows are server-gated PHN-received. family_planning
-                // ignores official=1 server-side, so its rows may predate PHN
-                // receipt and must not carry the badge (A4 F-A4-3-H1).
-                ...(phnReceivedOnly ? [{ key: 'official', label: '', render: () => <Badge tone="green">Official</Badge> }] : []),
+                // Family planning shows the woman's age right beside her name;
+                // the received list is the one place reviewers triage surveys.
+                ...(type === 'family_planning'
+                  ? [
+                    cfg.columns[0],
+                    { key: 'age', label: 'Age', render: (r) => formatAge(r.member?.birth_date) },
+                    ...(showsBarangay
+                      ? [{ key: 'barangay', label: 'Barangay', render: (r) => r.barangay || r.member?.family?.household?.barangay?.name || '—' }]
+                      : []),
+                    ...cfg.columns.slice(1),
+                  ]
+                  : cfg.columns),
+                // This tab only ever lists PHN-received rows, so every row is
+                // official and locked.
+                { key: 'official', label: '', render: () => <Badge tone="green">Official</Badge> },
                 {
                   key: 'view', label: '', render: (r) => (
                     <button
-                      onClick={() => { setDetail({ ...r, official: phnReceivedOnly, _submitted: !phnReceivedOnly }); detailModal.openModal() }}
+                      onClick={() => { setDetail({ ...r, official: true, _submitted: true }); detailModal.openModal() }}
                       className="flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:border-primary hover:text-primary"
                     >
                       <Eye size={13} /> View
@@ -357,20 +365,26 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
                   ),
                 },
               ]}
-              rows={submitted || []}
+              rows={received || []}
             />
           )}
         </div>
       )}
 
-      {!phnReceivedOnly && tab === 'ready' && (
+      {canSubmit && !phnReceivedOnly && tab === 'ready' && (
         <div className="mt-3">
-          <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm text-bodytext">
-              {(readyRows || []).length} record{(readyRows || []).length === 1 ? '' : 's'} ready — household officially received, not yet submitted
+              {(readyRows || []).length} record{(readyRows || []).length === 1 ? '' : 's'} ready — family officially received, not yet submitted
             </p>
-            <Button size="sm" disabled={submitMutation.isPending || (readyRows || []).filter((r) => !r._queued && r.barangay_id).length === 0} onClick={submitAll}>
-              {submitMutation.isPending ? <><Spinner className="text-white" /> Submitting…</> : armAll ? 'Tap again to confirm submit-all' : <><Send size={14} /> Submit all</>}
+            <Button
+              size="sm"
+              disabled={submitMutation.isPending || selectedRows.length === 0}
+              onClick={() => submitMutation.mutate(selectedRows)}
+            >
+              {submitMutation.isPending
+                ? <><Spinner className="text-white" /> Submitting…</>
+                : <><Send size={14} /> Submit selected{selectedRows.length ? ` (${selectedRows.length})` : ''}</>}
             </Button>
           </div>
           {isLoading && <p className="flex items-center gap-2 rounded-xl border border-ld bg-white p-10 text-sm text-bodytext"><Spinner /> Loading ready records…</p>}
@@ -380,35 +394,47 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
               <Button size="sm" className="mx-auto mt-4" onClick={() => refetch()}>Try again</Button>
             </div>
           )}
-          {(!isLoading && (!isError || (readyRows || []).length > 0)) && (readyRows || []).map((r) => (
-            <Card
-              key={r.id || r._outboxId}
-              className="mb-2 cursor-pointer transition-shadow hover:shadow-md"
-              onClick={() => { setDetail({ ...r, official: false }); detailModal.openModal() }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm">
-                  <b>{r.member ? `${r.member.first_name || ''} ${r.member.last_name || ''}` : (r.member_label || `Member #${r.member_id}`)}</b>
-                  <span className="text-bodytext"> · {cfg.typeLabel === 'family_planning' ? r.status : formatDate(r.date_given)}</span>
-                  {r._queued && <Badge tone="amber" className="ml-2">Queued</Badge>}
-                </div>
-                {!r._queued && (
-                  <span onClick={(e) => e.stopPropagation()}>
-                    <Button
-                      size="sm" variant="outline" disabled={submitMutation.isPending}
-                      onClick={() => submitMutation.mutate({ label: cfg.title, rows: [r] })}
+          {!isLoading && (!isError || (readyRows || []).length > 0) && (
+            <DataTable
+              emptyTitle="Nothing ready to submit. Records appear here once their family is officially received."
+              columns={[
+                {
+                  key: 'select',
+                  label: (
+                    <input
+                      type="checkbox" checked={allSelected} onChange={toggleAll}
+                      aria-label="Select all ready records"
+                      className="h-4 w-4 accent-teal-700"
+                    />
+                  ),
+                  render: (r) => (
+                    <input
+                      type="checkbox" checked={selected.has(r.id)} disabled={!selectable(r)}
+                      onChange={() => toggleSelected(r.id)}
+                      aria-label={`Select ${r.member ? `${r.member.first_name || ''} ${r.member.last_name || ''}`.trim() : `record ${r.id}`}`}
+                      className="h-4 w-4 accent-teal-700 disabled:opacity-30"
+                    />
+                  ),
+                },
+                ...cfg.columns,
+                {
+                  key: 'queued', label: '',
+                  render: (r) => (r._queued ? <Badge tone="amber">Queued — sync first</Badge> : null),
+                },
+                {
+                  key: 'view', label: '',
+                  render: (r) => (
+                    <button
+                      onClick={() => { setDetail({ ...r, official: false }); detailModal.openModal() }}
+                      className="flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:border-primary hover:text-primary"
                     >
-                      {submitMutation.isPending ? <Spinner /> : <Send size={14} />} Submit
-                    </Button>
-                  </span>
-                )}
-              </div>
-            </Card>
-          ))}
-          {!isLoading && !isError && (readyRows || []).length === 0 && (
-            <div className="rounded-xl border border-dashed border-ld bg-white p-10 text-center text-sm text-bodytext">
-              Nothing ready to submit. Records appear here once their household is officially received.
-            </div>
+                      <Eye size={13} /> View
+                    </button>
+                  ),
+                },
+              ]}
+              rows={readyRows || []}
+            />
           )}
         </div>
       )}
@@ -427,7 +453,7 @@ const { data: submitted, isLoading: subLoading, isFetching: subFetching, error: 
                     : <Badge tone="amber">Ready to submit</Badge>}
             </p>
             <dl className="grid grid-cols-2 gap-3 text-sm">
-              <div><dt className="text-xs text-bodytext">Member</dt><dd className="font-medium">{detail.member ? `${detail.member.first_name || ''} ${detail.member.last_name || ''}` : (detail.member_label || `#${detail.member_id || '—'}`)}</dd></div>
+              <div><dt className="text-xs text-bodytext">Family Member</dt><dd className="font-medium">{detail.member ? `${detail.member.first_name || ''} ${detail.member.last_name || ''}` : (detail.member_label || `#${detail.member_id || '—'}`)}</dd></div>
               <div><dt className="text-xs text-bodytext">Calendar year</dt><dd className="font-medium">{detail.calendar_year || '—'}</dd></div>
               {(type === 'deworming' || type === 'vitamin_a') && (
                 <>

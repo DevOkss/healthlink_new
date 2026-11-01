@@ -34,10 +34,15 @@ class ReportSheet implements FromArray, ShouldAutoSize, WithStyles, WithTitle, W
         $this->columns = $columns;
         // FromArray maps row by row, so EVERY element must be an array — a bare
         // string here is a TypeError, not a blank line.
+        // The scope fields are printed one per line above the table rather
+        // than repeated as columns on every row.
         $this->rows = array_merge(
             [[$reportName]],
             [['Calendar Year: ' . ($meta['calendar_year'] ?? '—')]],
-            [['Barangay: ' . ($meta['barangay'] ?? 'All') . '   |   Purok: ' . ($meta['purok'] ?? 'All') . '   |   BHW: ' . ($meta['bhw'] ?? 'All')]],
+            [['Barangay: ' . ($meta['barangay'] ?? 'All')]],
+            [['Purok: ' . ($meta['purok'] ?? 'All')]],
+            [['Name of BHW: ' . ($meta['bhw'] ?? 'All')]],
+            [['Name of Midwife: ' . ($meta['midwife'] ?? '—')]],
             [['Official records received by PHN   |   Generated: ' . ($meta['generated_at'] ?? '')]],
             [['']],
             [array_values(array_map(fn($c) => $c[1], $columns))],
@@ -65,7 +70,7 @@ class ReportSheet implements FromArray, ShouldAutoSize, WithStyles, WithTitle, W
                     $setup->setPaperSize(PhpPageSetup::PAPERSIZE_A3);
                     $setup->setFitToWidth(1);
                     $setup->setFitToHeight(0);
-                    $setup->setRowsToRepeatAtTopByStartAndEnd(6, 6);
+                    $setup->setRowsToRepeatAtTopByStartAndEnd(9, 9);
                     $sheet->setShowGridlines(false);
                 }
             },
@@ -75,11 +80,10 @@ class ReportSheet implements FromArray, ShouldAutoSize, WithStyles, WithTitle, W
     public function title(): string { return $this->title; }
 
     public function styles(Worksheet $sheet): array {
-        $headerRow = 6;
-        // The last cell actually written: the header plus however many data
-        // rows the report produced.
+        $headerRow = 9;
+        // Every constructed row is already accounted for, header included.
         $lastCol = Coordinate::stringFromColumnIndex(count($this->columns));
-        $lastRow = $headerRow + count($this->rows);
+        $lastRow = count($this->rows);
         $body = "A{$headerRow}:{$lastCol}{$lastRow}";
         return [
             1 => ['font' => ['bold' => true, 'size' => 14]],

@@ -2,7 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\DashboardController;
-use App\Http\Controllers\Api\EligibilityController;
+use App\Http\Controllers\Api\EligibleMembersController;
 use App\Http\Controllers\Api\FamilyController;
 use App\Http\Controllers\Api\ForkController;
 use App\Http\Controllers\Api\HouseholdController;
@@ -62,16 +62,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/service-options', [ServiceRecordController::class, 'options']);
 
     // Submissions workflow (§9-10)
-    Route::apiResource('submissions', SubmissionController::class)->only(['index', 'store', 'show']);
-    Route::post('/submissions/{submission}/transition', [SubmissionController::class, 'transition']);
+        Route::apiResource('submissions', SubmissionController::class)->only(['index', 'store', 'show', 'destroy']);
+        Route::post('/submissions/{submission}/transition', [SubmissionController::class, 'transition']);
 
     // Derived data (§8 masterlist, §16 analytics, §17 reports)
     Route::get('/records', [RecordsController::class, 'index']);
     Route::get('/records/{type}/{id}', [RecordsController::class, 'show']);
     Route::get('/masterlist', [MasterlistController::class, 'index']);
     Route::get('/wra', [WraController::class, 'index']);
-    // D/V eligibility lists (§22 step 7; contracts/eligibility.yaml)
-    Route::get('/eligibility', [EligibilityController::class, 'index']);
+    // D/V eligible members, generated from PHN-received households.
+    Route::get('/eligible-members', [EligibleMembersController::class, 'index']);
     Route::get('/analytics/summary', [AnalyticsController::class, 'summary']);
     Route::get('/reports/excel', [ReportController::class, 'legacyExcel']);
     Route::get('/reports/pdf', [ReportController::class, 'legacyPdf']);

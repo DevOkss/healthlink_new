@@ -9,6 +9,7 @@ use App\Models\Household;
 use App\Models\Member;
 use App\Models\Role;
 use App\Models\Submission;
+use App\Models\SubmissionSnapshot;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
@@ -28,13 +29,26 @@ class HealthlinkTest extends TestCase {
         return User::factory()->create(['role_id' => $r->id]);
     }
 
+    // The submit hand-off requires a staffed BHW Head desk for the barangay
+    // (nextDeskRefusal), so fixtures that submit must cover the desk first.
+    private function staffHead(int $barangayId): User {
+        $head = $this->makeUser('bhw-head');
+        $head->barangays()->attach($barangayId, ['purok' => null]);
+        return $head;
+    }
+
     // Walk a submission through the full §9 chain after the BHW has submitted:
     // BHW Head checks and forwards -> RHM validates and forwards -> PHN receives.
     // Each desk must act in turn; a role cannot skip ahead, which is what
-    // driveToReceived() protects the fixtures from accidentally doing.
+    // driveToReceived() protects the fixtures from accidentally doing. The RHM
+    // is attached to the batch's cluster because forwarding to an uncovered
+    // desk is refused.
     private function driveToReceived(int $submissionId): void {
+        $sub = Submission::findOrFail($submissionId);
         $head = $this->makeUser('bhw-head');
+        if ($sub->barangay_id) $head->barangays()->attach($sub->barangay_id, ['purok' => null]);
         $rhm = $this->makeUser('rhm');
+        if ($sub->cluster_id) $rhm->clusters()->attach($sub->cluster_id);
         $phn = $this->makeUser('phn');
         $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$submissionId}/transition", ['action' => 'forward'])->assertOk();
         $this->actingAs($rhm, 'sanctum')->postJson("/api/submissions/{$submissionId}/transition", ['action' => 'forward'])->assertOk();
@@ -56,18 +70,18 @@ class HealthlinkTest extends TestCase {
         $token = $bhw->createToken('t')->plainTextToken;
         $h = ['Authorization' => "Bearer $token"];
 
-        $fam = $this->withHeaders($h)->postJson('/api/families', [
-            'family_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026,
+        $fam = $this->withHeaders($h)->postJson('/api/households', [
+            'household_no' => 'HH-001', 'household_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026,
             'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
         ])->assertCreated()->json('data');
 
-        $hh = $this->withHeaders($h)->postJson('/api/households', [
-            'family_id' => $fam['id'], 'household_no' => 'HH-001', 'household_name' => 'Dela Cruz HH', 'is_4ps' => false,
+        $hh = $this->withHeaders($h)->postJson('/api/families', [
+            'household_id' => $fam['id'], 'family_name' => 'Dela Cruz HH', 'is_4ps' => false,
         ])->assertCreated()->json('data');
 
         // Child 5 years old -> deworming eligible, vitamin A not eligible
         $child = $this->withHeaders($h)->postJson('/api/members', [
-            'household_id' => $hh['id'], 'first_name' => 'Juan', 'last_name' => 'Dela Cruz',
+            'family_id' => $hh['id'], 'first_name' => 'Juan', 'last_name' => 'Dela Cruz',
             'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male',
             'relationship' => 'Son', 'civil_status' => 'Single',
         ])->assertCreated()->json('data');
@@ -76,17 +90,17 @@ class HealthlinkTest extends TestCase {
         $this->assertTrue($show['eligibility']['deworming']);
         $this->assertFalse($show['eligibility']['vitamin_a']);
 
-        // Deworming record should succeed
+        // Manual Deworming / Vitamin A entry is closed for every role; the
+        // eligibility flags above are the only client-side contract left.
         $this->withHeaders($h)->postJson('/api/deworming?type=deworming', [
             'member_id' => $child['id'], 'date_given' => now()->toDateString(),
             'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026,
-        ])->assertCreated();
+        ])->assertStatus(403)->assertJsonPath('code', 'collection_closed');
 
-        // Vitamin A should fail eligibility
         $this->withHeaders($h)->postJson('/api/deworming?type=vitamin_a', [
             'member_id' => $child['id'], 'date_given' => now()->toDateString(),
             'quantity' => '1 cap', 'calendar_year' => 2026,
-        ])->assertStatus(422);
+        ])->assertStatus(403)->assertJsonPath('code', 'collection_closed');
     }
 
     public function test_admin_may_only_add_heads_and_phn(): void {
@@ -151,10 +165,10 @@ class HealthlinkTest extends TestCase {
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head = $this->makeUser('bhw-head');
         $head->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Notif', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $fam = Household::create(['household_no' => 'HH-' . 'Notif', 'household_name' => 'Notif', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'family', 'record_id' => $fam->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
         ])->assertCreated()->json('data');
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->assertDatabaseHas('notifications', ['user_id' => $head->id, 'submission_id' => $sub['id']]);
@@ -166,13 +180,14 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Locked', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-L', 'household_name' => 'Locked HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'L', 'last_name' => 'Locked', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Locked', 'household_name' => 'Locked', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Locked HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'L', 'last_name' => 'Locked', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
         ])->assertCreated()->json('data');
+        $this->staffHead($barangay->id);
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->driveToReceived((int) $sub['id']);
         // Locked now: edits must 409, not silently overwrite
@@ -184,14 +199,14 @@ class HealthlinkTest extends TestCase {
         $b1 = Barangay::first();
         $b2 = Barangay::where('id', '!=', $b1->id)->first();
         $bhw1 = $this->makeUser('bhw');
-        $bhw1->barangays()->attach($b1->id, ['purok' => 'P1']);
+        $bhw1->barangays()->attach($b1->id, ['purok' => 'P']);
         $bhw2 = $this->makeUser('bhw');
-        $bhw2->barangays()->attach($b2->id, ['purok' => 'P2']);
+        $bhw2->barangays()->attach($b2->id, ['purok' => 'P']);
         $mk = function ($bhw, $barangay) {
-            $fam = Family::create(['family_name' => 'S'.$bhw->id, 'purok' => 'P', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+            $fam = Household::create(['household_no' => 'HH-' . 'S'.$bhw->id, 'household_name' => 'S'.$bhw->id, 'purok' => 'P', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
             return $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
                 'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-                'items' => [['record_type' => 'family', 'record_id' => $fam->id]],
+                'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
             ])->assertCreated()->json('data');
         };
         $mk($bhw1, $b1);
@@ -205,12 +220,12 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        Family::create(['family_name' => 'Draft Fam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        Household::create(['household_no' => 'HH-' . 'Draft Fam', 'household_name' => 'Draft Fam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
         $official = $this->actingAs($bhw, 'sanctum')->getJson('/api/analytics/summary?calendar_year=2026')->assertOk()->json('data');
-        $this->assertEquals(0, $official['families']);
+        $this->assertEquals(0, $official['households']);
         $this->assertTrue($official['official_only']);
         $all = $this->actingAs($bhw, 'sanctum')->getJson('/api/analytics/summary?calendar_year=2026&official=0')->assertOk()->json('data');
-        $this->assertEquals(1, $all['families']);
+        $this->assertEquals(1, $all['households']);
     }
 
     public function test_users_status_filter_and_newest_first(): void {
@@ -237,10 +252,10 @@ class HealthlinkTest extends TestCase {
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head = $this->makeUser('bhw-head');
         $head->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Del', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $fam = Household::create(['household_no' => 'HH-' . 'Del', 'household_name' => 'Del', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'family', 'record_id' => $fam->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
         ])->assertCreated()->json('data');
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $nid = $this->actingAs($head, 'sanctum')->getJson('/api/notifications')->assertOk()->json('data.0.id');
@@ -309,6 +324,42 @@ class HealthlinkTest extends TestCase {
         ])->assertForbidden();
     }
 
+    public function test_user_roster_and_detail_are_scoped_to_subordinates(): void {
+        $b1 = Barangay::first();
+        $b2 = Barangay::where('id', '!=', $b1->id)->first();
+        $c1 = $b1->cluster_id;
+        $c2 = Cluster::where('id', '!=', $c1)->first()->id;
+
+        $head = $this->makeUser('bhw-head')->refresh();
+        $head->barangays()->attach($b1->id, ['purok' => null]);
+        $ownBhw = $this->makeUser('bhw');
+        $ownBhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $otherBhw = $this->makeUser('bhw');
+        $otherBhw->barangays()->attach($b2->id, ['purok' => 'Purok 2']);
+        $peerHead = $this->makeUser('bhw-head');
+        $peerHead->barangays()->attach($b1->id, ['purok' => null]);
+
+        $rhmHead = $this->makeUser('rhm-head')->refresh();
+        $rhmHead->clusters()->attach($c1);
+        $ownRhm = $this->makeUser('rhm');
+        $ownRhm->clusters()->attach($c1);
+        $otherRhm = $this->makeUser('rhm');
+        $otherRhm->clusters()->attach($c2);
+
+        // BHW Head: roster holds own-barangay BHWs only, and so does show().
+        $list = $this->actingAs($head, 'sanctum')->getJson('/api/users')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing([$ownBhw->id], collect($list)->pluck('id')->all());
+        $this->actingAs($head, 'sanctum')->getJson("/api/users/{$ownBhw->id}")->assertOk();
+        $this->actingAs($head, 'sanctum')->getJson("/api/users/{$otherBhw->id}")->assertForbidden();
+        $this->actingAs($head, 'sanctum')->getJson("/api/users/{$peerHead->id}")->assertForbidden();
+
+        // RHM Head: roster holds own-cluster RHMs only, and so does show().
+        $list = $this->actingAs($rhmHead, 'sanctum')->getJson('/api/users')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing([$ownRhm->id], collect($list)->pluck('id')->all());
+        $this->actingAs($rhmHead, 'sanctum')->getJson("/api/users/{$ownRhm->id}")->assertOk();
+        $this->actingAs($rhmHead, 'sanctum')->getJson("/api/users/{$otherRhm->id}")->assertForbidden();
+    }
+
     public function test_household_member_lists_and_creates_are_scoped(): void {
         $b1 = Barangay::first();
         $b2 = Barangay::where('id', '!=', $b1->id)->first();
@@ -318,27 +369,27 @@ class HealthlinkTest extends TestCase {
         $h = ['Authorization' => "Bearer {$tok}"];
 
         $mkFam = function ($barangay, $name, $purok) {
-            return Family::create(['family_name' => $name, 'purok' => $purok, 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => 1]);
+            return Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => $purok, 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => 1]);
         };
         $f1 = $mkFam($b1, 'Own Fam', 'Purok 1');
         $f2 = $mkFam($b2, 'Other Fam', 'Purok 2');
-        $h1 = Household::create(['family_id' => $f1->id, 'household_no' => 'HH-O', 'household_name' => 'Own HH']);
-        $h2 = Household::create(['family_id' => $f2->id, 'household_no' => 'HH-X', 'household_name' => 'Other HH']);
+        $h1 = Family::create(['household_id' => $f1->id, 'family_name' => 'Own HH']);
+        $h2 = Family::create(['household_id' => $f2->id, 'family_name' => 'Other HH']);
 
         $hhs = $this->withHeaders($h)->getJson('/api/households')->assertOk()->json('data');
         $this->assertCount(1, $hhs);
-        $this->assertEquals($h1->id, $hhs[0]['id']);
+        $this->assertEquals($f1->id, $hhs[0]['id']);
 
         // Member creation into another barangay's household is forbidden
         $this->withHeaders($h)->postJson('/api/members', [
-            'household_id' => $h2->id, 'first_name' => 'Nope', 'last_name' => 'Nope',
+            'family_id' => $h2->id, 'first_name' => 'Nope', 'last_name' => 'Nope',
             'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male',
             'relationship' => 'Son', 'civil_status' => 'Single',
         ])->assertForbidden();
 
         // ...but fine in own household
         $memId = $this->withHeaders($h)->postJson('/api/members', [
-            'household_id' => $h1->id, 'first_name' => 'Yep', 'last_name' => 'Yep',
+            'family_id' => $h1->id, 'first_name' => 'Yep', 'last_name' => 'Yep',
             'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male',
             'relationship' => 'Son', 'civil_status' => 'Single',
         ])->assertCreated()->json('data.id');
@@ -369,26 +420,29 @@ class HealthlinkTest extends TestCase {
         $b2 = Barangay::where('id', '!=', $b1->id)->first();
         $bhw = $this->makeUser('bhw');
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $bhw2 = $this->makeUser('bhw');
+        $bhw2->barangays()->attach($b2->id, ['purok' => 'Purok 1']);
         $phn = $this->makeUser('phn');
 
-        $mkReceived = function ($barangay, $name) use ($bhw, $phn) {
-            $fam = Family::create(['family_name' => $name, 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-            $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-' . $name, 'household_name' => $name]);
-            $mem = Member::create(['household_id' => $hh->id, 'first_name' => $name, 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
-            $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+        $mkReceived = function ($barangay, $name, $actor) use ($bhw) {
+            $fam = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+            $hh = Family::create(['household_id' => $fam->id, 'family_name' => $name]);
+            $mem = Member::create(['family_id' => $hh->id, 'first_name' => $name, 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+            $sub = $this->actingAs($actor, 'sanctum')->postJson('/api/submissions', [
                 'barangay_id' => $barangay->id, 'calendar_year' => 2026,
                 'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
             ])->assertCreated()->json('data');
-            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->staffHead($barangay->id);
+            $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
             $this->driveToReceived((int) $sub['id']);
             return $mem;
         };
-        $m1 = $mkReceived($b1, 'Own');
-        $m2 = $mkReceived($b2, 'Other');
+        $m1 = $mkReceived($b1, 'Own', $bhw);
+        $m2 = $mkReceived($b2, 'Other', $bhw2);
         // Draft member never appears
-        $fam = Family::create(['family_name' => 'Draft', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-D', 'household_name' => 'Draft']);
-        Member::create(['household_id' => $hh->id, 'first_name' => 'Drafty', 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Draft', 'household_name' => 'Draft', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Draft']);
+        Member::create(['family_id' => $hh->id, 'first_name' => 'Drafty', 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
 
         // BHW sees only own barangay's received members
         $list = $this->actingAs($bhw, 'sanctum')->getJson('/api/masterlist?calendar_year=2026')->assertOk()->json('data');
@@ -406,11 +460,11 @@ class HealthlinkTest extends TestCase {
         $b2 = Barangay::where('id', '!=', $b1->id)->first();
         $bhw = $this->makeUser('bhw');
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
-        Family::create(['family_name' => 'F1', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        Family::create(['family_name' => 'F2', 'purok' => 'Purok 2', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b2->id, 'cluster_id' => $b2->cluster_id, 'created_by' => $bhw->id]);
+        Household::create(['household_no' => 'HH-' . 'F1', 'household_name' => 'F1', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        Household::create(['household_no' => 'HH-' . 'F2', 'household_name' => 'F2', 'purok' => 'Purok 2', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b2->id, 'cluster_id' => $b2->cluster_id, 'created_by' => $bhw->id]);
 
         $btok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
-        $own = $this->withToken($btok)->getJson('/api/families?calendar_year=2026')->assertOk()->json('data');
+        $own = $this->withToken($btok)->getJson('/api/households?calendar_year=2026')->assertOk()->json('data');
         $this->assertCount(1, $own);
         $this->assertEquals($b1->id, $own[0]['barangay_id']);
         $ownSubs = $this->withToken($btok)->getJson('/api/submissions')->assertOk()->json('data');
@@ -423,11 +477,11 @@ class HealthlinkTest extends TestCase {
         $head = $this->makeUser('bhw-head');
         $head->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
         $bhw = $this->makeUser('bhw');
-        Family::create(['family_name' => 'F1', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        Family::create(['family_name' => 'F2', 'purok' => 'Purok 2', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b2->id, 'cluster_id' => $b2->cluster_id, 'created_by' => $bhw->id]);
+        Household::create(['household_no' => 'HH-' . 'F1', 'household_name' => 'F1', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        Household::create(['household_no' => 'HH-' . 'F2', 'household_name' => 'F2', 'purok' => 'Purok 2', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b2->id, 'cluster_id' => $b2->cluster_id, 'created_by' => $bhw->id]);
 
         $htok = $this->postJson('/api/login', ['username' => $head->username, 'password' => 'password'])->assertOk()->json('token');
-        $all = $this->withToken($htok)->getJson('/api/families?calendar_year=2026')->assertOk()->json('data');
+        $all = $this->withToken($htok)->getJson('/api/households?calendar_year=2026')->assertOk()->json('data');
         $this->assertCount(1, $all);
         $this->assertEquals($b1->id, $all[0]['barangay_id']);
         $dash = $this->withToken($htok)->getJson('/api/dashboard?calendar_year=2026')->assertOk()->json('data');
@@ -438,14 +492,14 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $b1 = Barangay::first();
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'SearchFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        Household::create(['family_id' => $fam->id, 'household_no' => 'HH-SEARCH-9', 'household_name' => 'Search House']);
+        $fam = Household::create(['household_no' => 'SEARCH-9', 'household_name' => 'Search House', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        Family::create(['household_id' => $fam->id, 'family_name' => 'Search House']);
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
-        $byNo = $this->withToken($tok)->getJson('/api/families?household=SEARCH-9')->assertOk()->json('data');
+        $byNo = $this->withToken($tok)->getJson('/api/households?search=SEARCH-9')->assertOk()->json('data');
         $this->assertCount(1, $byNo);
-        $byName = $this->withToken($tok)->getJson('/api/families?household=Search House')->assertOk()->json('data');
+        $byName = $this->withToken($tok)->getJson('/api/households?search=Search House')->assertOk()->json('data');
         $this->assertCount(1, $byName);
-        $miss = $this->withToken($tok)->getJson('/api/families?household=ZZZ-NOMATCH')->assertOk()->json('data');
+        $miss = $this->withToken($tok)->getJson('/api/households?search=ZZZ-NOMATCH')->assertOk()->json('data');
         $this->assertCount(0, $miss);
     }
 
@@ -459,14 +513,10 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $bhw->barangays()->attach($mine->id, ['purok' => 'Purok 1']);
 
-        $fam = Family::create([
-            'family_name' => 'Rival Family', 'purok' => 'Purok 9', 'calendar_year' => 2026,
-            'water_sanitation' => 'Improved', 'barangay_id' => $theirs->id,
-            'cluster_id' => $theirs->cluster_id, 'created_by' => $bhw->id,
-        ]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-X', 'household_name' => 'Rival HH']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Rival Family', 'household_name' => 'Rival Family', 'purok' => 'Purok 9', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $theirs->id, 'cluster_id' => $theirs->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Rival HH']);
         $mem = Member::create([
-            'household_id' => $hh->id, 'first_name' => 'Rival', 'last_name' => 'Person',
+            'family_id' => $hh->id, 'first_name' => 'Rival', 'last_name' => 'Person',
             'birth_date' => '1990-01-01', 'sex' => 'Male', 'relationship' => 'Father',
             'civil_status' => 'Married',
         ]);
@@ -481,29 +531,25 @@ class HealthlinkTest extends TestCase {
 
         // Every write against a record outside the BHW's barangay must be
         // refused as out of scope, not applied.
-        $w('PUT', "/api/families/{$fam->id}")->assertStatus(403);
-        $w('DELETE', "/api/families/{$fam->id}")->assertStatus(403);
-        $w('PUT', "/api/households/{$hh->id}")->assertStatus(403);
-        $w('DELETE', "/api/households/{$hh->id}")->assertStatus(403);
+        $w('PUT', "/api/households/{$fam->id}")->assertStatus(403);
+        $w('DELETE', "/api/households/{$fam->id}")->assertStatus(403);
+        $w('PUT', "/api/families/{$hh->id}")->assertStatus(403);
+        $w('DELETE', "/api/families/{$hh->id}")->assertStatus(403);
         $w('PUT', "/api/members/{$mem->id}")->assertStatus(403);
         $w('DELETE', "/api/members/{$mem->id}")->assertStatus(403);
         $w('PUT', "/api/deworming/{$dose->id}?type=deworming")->assertStatus(403);
         $w('DELETE', "/api/deworming/{$dose->id}?type=deworming")->assertStatus(403);
 
         // And nothing was actually mutated or removed.
-        $this->assertDatabaseHas('families', ['id' => $fam->id, 'family_name' => 'Rival Family']);
-        $this->assertDatabaseHas('households', ['id' => $hh->id]);
+        $this->assertDatabaseHas('households', ['id' => $fam->id, 'household_name' => 'Rival Family']);
+        $this->assertDatabaseHas('families', ['id' => $hh->id]);
         $this->assertDatabaseHas('members', ['id' => $mem->id]);
         $this->assertDatabaseHas('deworming_records', ['id' => $dose->id]);
 
         // The BHW's own records in their own barangay still work.
-        $okFam = Family::create([
-            'family_name' => 'My Family', 'purok' => 'Purok 1', 'calendar_year' => 2026,
-            'water_sanitation' => 'Improved', 'barangay_id' => $mine->id,
-            'cluster_id' => $mine->cluster_id, 'created_by' => $bhw->id,
-        ]);
-        $w('PUT', "/api/families/{$okFam->id}")->assertStatus(200)
-            ->assertJsonPath('data.family_name', 'My Family');
+        $okFam = Household::create(['household_no' => 'HH-' . 'My Family', 'household_name' => 'My Family', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $mine->id, 'cluster_id' => $mine->cluster_id, 'created_by' => $bhw->id]);
+        $w('PUT', "/api/households/{$okFam->id}")->assertStatus(200)
+            ->assertJsonPath('data.household_name', 'My Family');
     }
 
     // An offline edit to a locked record is carried into the next year's copy
@@ -514,22 +560,18 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
 
-        $fam = Family::create([
-            'family_name' => 'Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026,
-            'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
-            'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id,
-        ]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-1', 'household_name' => 'Cruz HH']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Cruz', 'household_name' => 'Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Cruz HH']);
         $mem = Member::create([
-            'household_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Cruz',
+            'family_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Cruz',
             'birth_date' => '1990-05-05', 'sex' => 'Female', 'relationship' => 'Mother', 'civil_status' => 'Married',
         ]);
 
+        $this->staffHead($barangay->id);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [
-                ['record_type' => 'family', 'record_id' => $fam->id],
-                ['record_type' => 'household', 'record_id' => $hh->id],
+                ['record_type' => 'household', 'record_id' => $fam->id],
                 ['record_type' => 'member', 'record_id' => $mem->id],
             ],
         ])->assertCreated()->json('data');
@@ -554,9 +596,9 @@ class HealthlinkTest extends TestCase {
 
         $newMem = Member::find($fork['record_id']);
         $this->assertSame('Ana', $newMem->first_name);
-        $this->assertSame(2027, $newMem->household->family->calendar_year);
-        // The device needs the new household id to re-point its cached members.
-        $this->assertSame($newMem->household_id, $fork['parent_id']);
+        $this->assertSame(2027, $newMem->family->household->calendar_year);
+        // The device needs the new family id to re-point its cached members.
+        $this->assertSame($newMem->family_id, $fork['parent_id']);
 
         // The 2026 original is untouched — the fork is a copy, not a move.
         $this->assertDatabaseHas('members', ['id' => $mem->id, 'first_name' => 'Ana']);
@@ -574,14 +616,10 @@ class HealthlinkTest extends TestCase {
         $bhw = $this->makeUser('bhw');
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
 
-        $fam = Family::create([
-            'family_name' => 'Reyes', 'purok' => 'Purok 1', 'calendar_year' => 2026,
-            'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id,
-            'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id,
-        ]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-2', 'household_name' => 'Reyes HH']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Reyes', 'household_name' => 'Reyes', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Reyes HH']);
         $mem = Member::create([
-            'household_id' => $hh->id, 'first_name' => 'Ben', 'last_name' => 'Reyes',
+            'family_id' => $hh->id, 'first_name' => 'Ben', 'last_name' => 'Reyes',
             'birth_date' => '1988-02-02', 'sex' => 'Male', 'relationship' => 'Father', 'civil_status' => 'Married',
         ]);
 
@@ -594,10 +632,10 @@ class HealthlinkTest extends TestCase {
         $this->assertSame($a['record_id'], $b['record_id']);
         // Exactly one 2027 family / household / member was added, and the 2026
         // originals still stand.
-        $this->assertSame(1, Family::where('family_name', 'Reyes')->where('calendar_year', 2027)->count());
-        $this->assertSame(2, Household::where('household_no', 'HH-2')->count(), '2026 + 2027 copies only');
+        $this->assertSame(1, Family::where('family_name', 'Reyes HH')->whereHas('household', fn($q) => $q->where('calendar_year', 2027))->count());
+        $this->assertSame(2, Household::where('household_no', 'HH-Reyes')->count(), '2026 + 2027 copies only');
         $this->assertSame(2, Member::where('first_name', 'Ben')->count(), '2026 + 2027 copies only');
-        $this->assertSame(2, Family::where('family_name', 'Reyes')->count(), '2026 + 2027 copies only');
+        $this->assertSame(2, Family::where('family_name', 'Reyes HH')->count(), '2026 + 2027 copies only');
     }
 
     // A natural-key duplicate is a *different* 409 from a lock, and the client
@@ -608,122 +646,97 @@ class HealthlinkTest extends TestCase {
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
 
         $payload = [
-            'family_name' => 'Santos', 'purok' => 'Purok 1', 'calendar_year' => 2026,
+            'household_no' => 'HH-Santos', 'household_name' => 'Santos', 'purok' => 'Purok 1', 'calendar_year' => 2026,
             'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
         ];
         $id = $this->withHeaders($h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken])
-            ->postJson('/api/families', $payload)->assertCreated()->json('data.id');
+            ->postJson('/api/households', $payload)->assertCreated()->json('data.id');
 
-        $dup = $this->withHeaders($h)->postJson('/api/families', $payload)->assertStatus(409);
+        $dup = $this->withHeaders($h)->postJson('/api/households', $payload)->assertStatus(409);
         $this->assertSame('duplicate', $dup->json('code'));
         $this->assertNotSame('locked', $dup->json('code'));
 
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'family', 'record_id' => $id]],
+            'items' => [['record_type' => 'household', 'record_id' => $id]],
         ])->assertCreated()->json('data');
+        $this->staffHead($barangay->id);
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->driveToReceived((int) $sub['id']);
 
-        $this->withHeaders($h)->putJson("/api/families/{$id}", ['family_name' => 'Santos Jr'])
+        $this->withHeaders($h)->putJson("/api/households/{$id}", ['household_name' => 'Santos Jr'])
             ->assertStatus(409)->assertJsonPath('code', 'locked');
     }
 
-    // Deworming and Vitamin A are semiannual: two rounds per calendar year. A
-// member may be given twice in one year, but not twice in the same round.
-public function test_deworming_and_vitamin_a_allow_two_rounds_per_year(): void {
-    $barangay = Barangay::first();
-    $bhw = $this->makeUser('bhw');
-    $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+    // Deworming and Vitamin A are no longer entered through the API at all:
+    // the channel is closed for every role (R7), so the only contract left is
+    // the refusal itself and the fact that it writes nothing.
+    public function test_manual_deworming_and_vitamin_a_entry_is_closed(): void {
+        $barangay = Barangay::first();
+        $bhw = $this->makeUser('bhw');
+        $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
 
-    $fam = Family::create([
-        'family_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026,
-        'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
-        'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id,
-    ]);
-    $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-D', 'household_name' => 'Dela Cruz']);
-    // Deworming is for 1-19 year olds.
-    $mem = Member::create([
-        'household_id' => $hh->id, 'first_name' => 'Junior', 'last_name' => 'Dela Cruz',
-        'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male',
-        'relationship' => 'Son', 'civil_status' => 'Single',
-    ]);
+        $fam = Household::create(['household_no' => 'HH-' . 'Dela Cruz', 'household_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Dela Cruz']);
+        $mem = Member::create([
+            'family_id' => $hh->id, 'first_name' => 'Junior', 'last_name' => 'Dela Cruz',
+            'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male',
+            'relationship' => 'Son', 'civil_status' => 'Single',
+        ]);
 
-    $h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken];
-    $dose = fn(array $over = []) => array_merge([
-        'member_id' => $mem->id, 'deworming_type' => 'Albendazole', 'quantity' => '1 tab',
-        'calendar_year' => 2026,
-    ], $over);
+        $h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken];
+        $dose = ['member_id' => $mem->id, 'date_given' => now()->toDateString(),
+            'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026];
 
-    // Round is derived from the date when not stated.
-    $r1 = $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-06-15']))
-        ->assertCreated()->json('data');
-    $this->assertSame(1, $r1['round']);
+        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose)
+            ->assertStatus(403)->assertJsonPath('code', 'collection_closed');
+        $this->withHeaders($h)->postJson('/api/deworming?type=vitamin_a', [
+            'member_id' => $mem->id, 'date_given' => now()->toDateString(),
+            'quantity' => '1 cap', 'calendar_year' => 2026,
+        ])->assertStatus(403)->assertJsonPath('code', 'collection_closed');
 
-    $r2 = $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-12-10']))
-        ->assertCreated()->json('data');
-    $this->assertSame(2, $r2['round'], 'A dose given in December is round 2');
-
-    // Same round again is a duplicate, even on a different date.
-    $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-06-20']))
-        ->assertStatus(409)->assertJsonPath('code', 'duplicate');
-    $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-12-20']))
-        ->assertStatus(409)->assertJsonPath('code', 'duplicate');
-
-    // An explicit round is honoured.
-    $explicit = $this->withHeaders($h)->postJson('/api/deworming?type=deworming',
-        $dose(['date_given' => '2027-01-15', 'calendar_year' => 2027, 'round' => 1]))->assertCreated()->json('data');
-    $this->assertSame(1, $explicit['round']);
-    $this->withHeaders($h)->postJson('/api/deworming?type=deworming',
-        $dose(['date_given' => '2027-01-20', 'calendar_year' => 2027, 'round' => 1]))->assertStatus(409);
-
-    // Both rounds persisted as distinct rows for the same member and year.
-    $this->assertSame(2, DewormingRecord::where('member_id', $mem->id)->where('calendar_year', 2026)->count());
-
-    // Vitamin A: eligible ages are 6-59 months, so the same shape applies.
-    $baby = Member::create([
-        'household_id' => $hh->id, 'first_name' => 'Baby', 'last_name' => 'Dela Cruz',
-        'birth_date' => now()->subMonths(12)->toDateString(), 'sex' => 'Female',
-        'relationship' => 'Daughter', 'civil_status' => 'Single',
-    ]);
-    $vit = fn(array $over = []) => array_merge([
-        'member_id' => $baby->id, 'quantity' => '200,000 IU', 'calendar_year' => 2026,
-    ], $over);
-    $this->withHeaders($h)->postJson('/api/deworming?type=vitamin_a', $vit(['date_given' => '2026-06-01']))->assertCreated();
-    $this->withHeaders($h)->postJson('/api/deworming?type=vitamin_a', $vit(['date_given' => '2026-12-01']))->assertCreated();
-    $this->withHeaders($h)->postJson('/api/deworming?type=vitamin_a', $vit(['date_given' => '2026-12-05']))->assertStatus(409);
-    $this->assertSame(2, \App\Models\VitaminARecord::where('member_id', $baby->id)->count());
-}
+        $this->assertSame(0, DewormingRecord::where('member_id', $mem->id)->count());
+        $this->assertSame(0, \App\Models\VitaminARecord::where('member_id', $mem->id)->count());
+    }
 
     // Deworming and Vitamin A are submitted as one batch per round, so the service
 // list has to be able to show a single round. A bad round filter must not
-// quietly return the other round instead.
+// quietly return the other round instead. D/V reads are official-only, so the
+// fixtures walk both the household and the doses through receipt first.
 public function test_service_list_can_filter_to_a_single_round(): void {
     $barangay = Barangay::first();
     $bhw = $this->makeUser('bhw');
     $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+    $this->staffHead($barangay->id);
 
-    $fam = Family::create([
-        'family_name' => 'Reyes', 'purok' => 'Purok 1', 'calendar_year' => 2026,
-        'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
-        'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id,
-    ]);
-    $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-R', 'household_name' => 'Reyes HH']);
+    $fam = Household::create(['household_no' => 'HH-' . 'Reyes', 'household_name' => 'Reyes', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+    $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Reyes HH']);
     $mem = Member::create([
-        'household_id' => $hh->id, 'first_name' => 'Kid', 'last_name' => 'Reyes',
+        'family_id' => $hh->id, 'first_name' => 'Kid', 'last_name' => 'Reyes',
         'birth_date' => now()->subYears(6)->toDateString(), 'sex' => 'Male',
         'relationship' => 'Son', 'civil_status' => 'Single',
     ]);
 
-    $h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken];
-    $dose = fn(array $over = []) => array_merge([
+    $mkDose = fn(array $over = []) => DewormingRecord::create(array_merge([
         'member_id' => $mem->id, 'deworming_type' => 'Albendazole', 'quantity' => '1 tab',
-        'calendar_year' => 2026,
-    ], $over);
+        'calendar_year' => 2026, 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id,
+    ], $over));
+    $d1 = $mkDose(['date_given' => '2026-03-01', 'round' => 1]);
+    $d2 = $mkDose(['date_given' => '2026-10-01', 'round' => 2]);
 
-    $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-03-01']))->assertCreated();
-    $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose(['date_given' => '2026-10-01']))->assertCreated();
+    $receive = function (array $items) use ($bhw, $barangay) {
+        $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+            'barangay_id' => $barangay->id, 'calendar_year' => 2026, 'items' => $items,
+        ])->assertCreated()->json('data');
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+        $this->driveToReceived((int) $s['id']);
+    };
+    $receive([
+        ['record_type' => 'household', 'record_id' => $fam->id],
+        ['record_type' => 'member', 'record_id' => $mem->id],
+    ]);
 
+    $h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken];
     $list = fn($p) => $this->withHeaders($h)->getJson('/api/deworming?type=deworming&calendar_year=2026&per_page=50' . $p);
     $rows = fn($p) => $list($p)->assertOk()->json('data');
 
@@ -746,14 +759,14 @@ public function test_service_list_can_filter_to_a_single_round(): void {
     // Family planning has no round, so the filter is ignored rather than
     // emptying the list.
     $mother = Member::create([
-        'household_id' => $hh->id, 'first_name' => 'Nanay', 'last_name' => 'Reyes',
+        'family_id' => $hh->id, 'first_name' => 'Nanay', 'last_name' => 'Reyes',
         'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female',
         'relationship' => 'Mother', 'civil_status' => 'Married',
     ]);
-    $this->withHeaders($h)->postJson('/api/deworming?type=family_planning', [
+    $this->actingAs($bhw, 'sanctum')->postJson('/api/deworming?type=family_planning', [
         'member_id' => $mother->id, 'calendar_year' => 2026, 'status' => 'Non-user',
     ])->assertCreated();
-    $fp = $this->withHeaders($h)->getJson('/api/deworming?type=family_planning&calendar_year=2026&round=1&per_page=50')->json('data');
+    $fp = $this->actingAs($bhw, 'sanctum')->getJson('/api/deworming?type=family_planning&calendar_year=2026&round=1&per_page=50')->json('data');
     $this->assertCount(1, $fp);
 }
 
@@ -769,17 +782,13 @@ public function test_household_and_member_search_cannot_escape_scope(): void {
     $bhw->barangays()->attach($mine->id, ['purok' => 'Purok 1']);
 
     $mkFamily = function ($barangay, $purok, $name) {
-        $f = Family::create([
-            'family_name' => $name, 'purok' => $purok, 'calendar_year' => 2026,
-            'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
-            'cluster_id' => $barangay->cluster_id, 'created_by' => null,
-        ]);
-        return Household::create(['family_id' => $f->id, 'household_no' => 'HH-1', 'household_name' => $name]);
+        $f = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => $purok, 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => null]);
+        return [$f, Family::create(['household_id' => $f->id, 'family_name' => $name])];
     };
 
     // Same household name and number in both barangays.
-    $okHh = $mkFamily($mine, 'Purok 1', 'Santos');
-    $otherHh = $mkFamily($theirs, 'Purok 9', 'Santos');
+    [$okHh, $okFam] = $mkFamily($mine, 'Purok 1', 'Santos');
+    [$otherHh, $otherFam] = $mkFamily($theirs, 'Purok 9', 'Santos');
 
     $h = ['Authorization' => 'Bearer ' . $bhw->createToken('t')->plainTextToken];
 
@@ -794,11 +803,11 @@ public function test_household_and_member_search_cannot_escape_scope(): void {
 
     // Same for members: identical name in both barangays.
     $okMem = Member::create([
-        'household_id' => $okHh->id, 'first_name' => 'Maria', 'last_name' => 'Santos',
+        'family_id' => $okFam->id, 'first_name' => 'Maria', 'last_name' => 'Santos',
         'birth_date' => '1990-01-01', 'sex' => 'Female', 'relationship' => 'Mother', 'civil_status' => 'Married',
     ]);
     $otherMem = Member::create([
-        'household_id' => $otherHh->id, 'first_name' => 'Maria', 'last_name' => 'Santos',
+        'family_id' => $otherFam->id, 'first_name' => 'Maria', 'last_name' => 'Santos',
         'birth_date' => '1990-01-01', 'sex' => 'Female', 'relationship' => 'Mother', 'civil_status' => 'Married',
     ]);
 
@@ -819,19 +828,15 @@ public function test_downloading_a_single_household_is_limited_to_own_barangay()
     $bhw->barangays()->attach($mine->id, ['purok' => 'Purok 1']);
 
     $mk = function ($barangay, $purok, $name) {
-        $f = Family::create([
-            'family_name' => $name, 'purok' => $purok, 'calendar_year' => 2026,
-            'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id,
-            'cluster_id' => $barangay->cluster_id,
-        ]);
-        return [$f, Household::create(['family_id' => $f->id, 'household_no' => 'HH-1', 'household_name' => $name])];
+        $f = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => $purok, 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id]);
+        return [$f, Family::create(['household_id' => $f->id, 'family_name' => $name])];
     };
 
-    [$myFam, $myHh] = $mk($mine, 'Purok 1', 'Mine');
-    [$theirFam, $theirHh] = $mk($theirs, 'Purok 9', 'Theirs');
+    [$myHh, $myFam] = $mk($mine, 'Purok 1', 'Mine');
+    [$theirHh, $theirFam] = $mk($theirs, 'Purok 9', 'Theirs');
 
     $theirMem = Member::create([
-        'household_id' => $theirHh->id, 'first_name' => 'Private', 'last_name' => 'Person',
+        'family_id' => $theirFam->id, 'first_name' => 'Private', 'last_name' => 'Person',
         'birth_date' => '1990-01-01', 'sex' => 'Female', 'relationship' => 'Mother', 'civil_status' => 'Married',
     ]);
 
@@ -871,25 +876,26 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
-        $famPayload = ['family_name' => 'Dup Fam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b1->id];
+        $famPayload = ['household_no' => 'HH-DUP-1', 'household_name' => 'Dup Fam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b1->id];
 
-        $first = $this->withHeaders($h)->postJson('/api/families', $famPayload)->assertCreated()->json('data.id');
+        $first = $this->withHeaders($h)->postJson('/api/households', $famPayload)->assertCreated()->json('data.id');
         // Same family re-submitted (e.g. repeat sync) -> 409 with existing id, no duplicate
-        $dup = $this->withHeaders($h)->postJson('/api/families', $famPayload)->assertStatus(409)->json();
+        $dup = $this->withHeaders($h)->postJson('/api/households', $famPayload)->assertStatus(409)->json();
         $this->assertEquals($first, $dup['existing_id']);
         // ...but next calendar year is a legitimately new record
-        $this->withHeaders($h)->postJson('/api/families', array_merge($famPayload, ['calendar_year' => 2027]))->assertCreated();
+        $this->withHeaders($h)->postJson('/api/households', array_merge($famPayload, ['calendar_year' => 2027]))->assertCreated();
 
-        $hh = Household::create(['family_id' => $first, 'household_no' => 'HH-D', 'household_name' => 'Dup HH']);
-        $memPayload = ['household_id' => $hh->id, 'first_name' => 'Dup', 'last_name' => 'Kid', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'];
+        $hh = Family::create(['household_id' => $first, 'family_name' => 'Dup HH']);
+        $memPayload = ['family_id' => $hh->id, 'first_name' => 'Dup', 'last_name' => 'Kid', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'];
         $memId = $this->withHeaders($h)->postJson('/api/members', $memPayload)->assertCreated()->json('data.id');
         $dupMem = $this->withHeaders($h)->postJson('/api/members', $memPayload)->assertStatus(409)->json();
         $this->assertEquals($memId, $dupMem['existing_id']);
 
-        // Same deworming dose twice -> 409; FP twice in a year -> friendly 422
+        // D/V entry is closed, so a replayed dose cannot duplicate either.
         $dose = ['member_id' => $memId, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026];
-        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose)->assertCreated();
-        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose)->assertStatus(409);
+        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose)
+            ->assertStatus(403)->assertJsonPath('code', 'collection_closed');
+        $this->assertSame(0, DewormingRecord::where('member_id', $memId)->count());
     }
 
     public function test_households_official_and_submittable_tabs(): void {
@@ -900,10 +906,11 @@ public function test_sync_dedup_natural_keys(): void {
         $h = ['Authorization' => "Bearer {$tok}"];
         $phn = $this->makeUser('phn');
 
-        $fam = Family::create(['family_name' => 'TabFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hhOfficial = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-O', 'household_name' => 'Official HH']);
-        $hhReady = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-R', 'household_name' => 'Ready HH']);
-        $mem = Member::create(['household_id' => $hhOfficial->id, 'first_name' => 'Off', 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $hhOfficial = Household::create(['household_no' => 'HH-TAB-1', 'household_name' => 'TabFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hhReady = Household::create(['household_no' => 'HH-TAB-2', 'household_name' => 'TabFam 2', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $famOfficial = Family::create(['household_id' => $hhOfficial->id, 'family_name' => 'Official Fam']);
+        Family::create(['household_id' => $hhReady->id, 'family_name' => 'Ready Fam']);
+        $mem = Member::create(['family_id' => $famOfficial->id, 'first_name' => 'Off', 'last_name' => 'M', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
 
         // Nothing official yet
         $this->assertCount(0, $this->withHeaders($h)->getJson('/api/households?official=1&calendar_year=2026')->assertOk()->json('data'));
@@ -918,6 +925,7 @@ public function test_sync_dedup_natural_keys(): void {
                 ['record_type' => 'member', 'record_id' => $mem->id],
             ],
         ])->assertCreated()->json('data');
+        $this->staffHead($b1->id);
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->driveToReceived((int) $sub['id']);
 
@@ -935,49 +943,56 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw = $this->makeUser('bhw');
         $b1 = Barangay::first();
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $this->staffHead($b1->id);
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
-        $phn = $this->makeUser('phn');
 
         // Household A becomes official (received); household B stays working.
-        $fam = Family::create(['family_name' => 'SvcFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hhA = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-A', 'household_name' => 'Official HH']);
-        $hhB = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-B', 'household_name' => 'Working HH']);
-        $mkid = function ($hh) {
-            return Member::create(['household_id' => $hh->id, 'first_name' => 'Kid', 'last_name' => 'H' . $hh->id, 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'])->id;
+        $hhA = Household::create(['household_no' => 'HH-SVC-1', 'household_name' => 'Official HH', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hhB = Household::create(['household_no' => 'HH-SVC-2', 'household_name' => 'Working HH', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $famA = Family::create(['household_id' => $hhA->id, 'family_name' => 'Official Fam']);
+        $famB = Family::create(['household_id' => $hhB->id, 'family_name' => 'Working Fam']);
+        $mkid = function ($fam) {
+            return Member::create(['family_id' => $fam->id, 'first_name' => 'Kid', 'last_name' => 'H' . $fam->id, 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'])->id;
         };
-        $kidA = $mkid($hhA);
-        $kidB = $mkid($hhB);
-        $dose = function ($kid) {
-            return ['member_id' => $kid, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026];
-        };
-        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose($kidA))->assertCreated();
-        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', $dose($kidB))->assertCreated();
+        $kidA = $mkid($famA);
+        $kidB = $mkid($famB);
+        $mkDose = fn($kid) => DewormingRecord::create([
+            'member_id' => $kid, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole',
+            'quantity' => '1 tab', 'calendar_year' => 2026, 'round' => 1,
+            'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id,
+        ])->id;
+        $doseA = $mkDose($kidA);
+        $doseB = $mkDose($kidB);
 
-        // Nothing received yet: official empty, but B's household isn't official so nothing submittable either
+        $receive = function (array $items) use ($bhw, $b1) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b1->id, 'calendar_year' => 2026, 'items' => $items,
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->driveToReceived((int) $s['id']);
+        };
+
+        // Nothing received yet: the D/V tabs are both empty.
         $this->assertCount(0, $this->withHeaders($h)->getJson('/api/deworming?type=deworming&official=1&calendar_year=2026')->assertOk()->json('data'));
         $this->assertCount(0, $this->withHeaders($h)->getJson('/api/deworming?type=deworming&submittable=1&calendar_year=2026')->assertOk()->json('data'));
 
-        // Receive household A (with its member) via submission
-        $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
-            'barangay_id' => $b1->id, 'calendar_year' => 2026,
-            'items' => [
-                ['record_type' => 'household', 'record_id' => $hhA->id],
-                ['record_type' => 'member', 'record_id' => $kidA],
-            ],
-        ])->assertCreated()->json('data');
-        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
-        $this->driveToReceived((int) $sub['id']);
+        // Receiving the household makes its members' doses official at once:
+        // D/V has no separate submission.
+        $receive([
+            ['record_type' => 'household', 'record_id' => $hhA->id],
+            ['record_type' => 'member', 'record_id' => $kidA],
+        ]);
 
-        // A's dose is now submittable (household official); B's is blocked
-        $ready = $this->withHeaders($h)->getJson('/api/deworming?type=deworming&submittable=1&calendar_year=2026')->assertOk()->json('data');
-        $this->assertCount(1, $ready);
+        $official = $this->withHeaders($h)->getJson('/api/deworming?type=deworming&official=1&calendar_year=2026')->assertOk()->json('data');
+        $this->assertCount(1, $official);
+        $this->assertSame($doseA, $official[0]['id']);
+        $this->assertCount(0, $this->withHeaders($h)->getJson('/api/deworming?type=deworming&submittable=1&calendar_year=2026')->assertOk()->json('data'));
 
-        // Submitting B's dose directly is rejected by the server gate
-        $doseB = DewormingRecord::where('member_id', $kidB)->first();
-        $this->withHeaders($h)->postJson('/api/submissions', [
+        // D/V records cannot be submitted as their own batches.
+        $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $b1->id, 'calendar_year' => 2026, 'submission_type' => 'deworming',
-            'items' => [['record_type' => 'deworming', 'record_id' => $doseB->id]],
+            'items' => [['record_type' => 'deworming', 'record_id' => $doseB]],
         ])->assertStatus(422);
     }
 
@@ -985,16 +1000,34 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw = $this->makeUser('bhw');
         $b1 = Barangay::first();
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $this->staffHead($b1->id);
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
-        $fam = Family::create(['family_name' => 'HHF', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-1', 'household_name' => 'H1']);
-        $other = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-2', 'household_name' => 'H2']);
-        $mkid = fn($hhId) => Member::create(['household_id' => $hhId, 'first_name' => 'K', 'last_name' => 'L', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'])->id;
-        $k1 = $mkid($hh->id);
-        $mkid($other->id);
-        $dose = ['date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026];
-        $this->withHeaders($h)->postJson('/api/deworming?type=deworming', array_merge($dose, ['member_id' => $k1]))->assertCreated();
+        $hh = Household::create(['household_no' => 'HH-HHF-1', 'household_name' => 'HHF', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $other = Household::create(['household_no' => 'HH-HHF-2', 'household_name' => 'HHF 2', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $f1 = Family::create(['household_id' => $hh->id, 'family_name' => 'H1']);
+        $f2 = Family::create(['household_id' => $other->id, 'family_name' => 'H2']);
+        $mkid = fn($famId) => Member::create(['family_id' => $famId, 'first_name' => 'K', 'last_name' => 'L', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single'])->id;
+        $k1 = $mkid($f1->id);
+        $mkid($f2->id);
+        $dose = DewormingRecord::create([
+            'member_id' => $k1, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole',
+            'quantity' => '1 tab', 'calendar_year' => 2026, 'round' => 1,
+            'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id,
+        ]);
+
+        $receive = function (array $items) use ($bhw, $b1) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b1->id, 'calendar_year' => 2026, 'items' => $items,
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->driveToReceived((int) $s['id']);
+        };
+        $receive([
+            ['record_type' => 'household', 'record_id' => $hh->id],
+            ['record_type' => 'member', 'record_id' => $k1],
+        ]);
+
         $list = $this->withHeaders($h)->getJson("/api/deworming?type=deworming&household_id={$hh->id}")->assertOk()->json('data');
         $this->assertCount(1, $list);
         $this->assertEquals($k1, $list[0]['member_id']);
@@ -1007,70 +1040,210 @@ public function test_sync_dedup_natural_keys(): void {
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
 
-        $fam = Family::create(['family_name' => 'HeadFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hh1 = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-1', 'household_name' => 'H1']);
-        $hh2 = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-2', 'household_name' => 'H2']);
-        $mkid = fn($hhId, $fn) => Member::create(['household_id' => $hhId, 'first_name' => $fn, 'last_name' => 'L', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married'])->id;
+        $fam = Household::create(['household_no' => 'HH-' . 'HeadFam', 'household_name' => 'HeadFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hh1 = Family::create(['household_id' => $fam->id, 'family_name' => 'H1']);
+        $mkid = fn($famId, $fn) => Member::create(['family_id' => $famId, 'first_name' => $fn, 'last_name' => 'L', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married'])->id;
         $m1 = $mkid($hh1->id, 'A');
-        $m2 = $mkid($hh2->id, 'B');
+        $m2 = $mkid($hh1->id, 'B');
 
-        // Head can come from any household of the family (only one head total).
-        // Setting a new head automatically unmarks the old one (is_head flag).
-        $this->withHeaders($h)->putJson("/api/families/{$fam->id}", ['head_member_id' => $m2])->assertOk();
+        // Only one head per family. Setting a new head automatically unmarks
+        // the old one (is_head flag).
+        $this->withHeaders($h)->putJson("/api/families/{$hh1->id}", ['head_member_id' => $m2])->assertOk();
         $this->assertTrue(Member::find($m2)->is_head);
         $this->assertFalse(Member::find($m1)->is_head);
-        $this->withHeaders($h)->putJson("/api/families/{$fam->id}", ['head_member_id' => $m1])->assertOk();
+        $this->withHeaders($h)->putJson("/api/families/{$hh1->id}", ['head_member_id' => $m1])->assertOk();
         $this->assertTrue(Member::find($m1)->is_head);
         $this->assertFalse(Member::find($m2)->is_head);
 
         // Outsider from another family is rejected
-        $fam2 = Family::create(['family_name' => 'Other', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hhO = Household::create(['family_id' => $fam2->id, 'household_no' => 'HH-O', 'household_name' => 'HO']);
+        $fam2 = Household::create(['household_no' => 'HH-' . 'Other', 'household_name' => 'Other', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hhO = Family::create(['household_id' => $fam2->id, 'family_name' => 'HO']);
         $outsider = $mkid($hhO->id, 'Z');
-        $this->withHeaders($h)->putJson("/api/families/{$fam->id}", ['head_member_id' => $outsider])->assertStatus(422);
+        $this->withHeaders($h)->putJson("/api/families/{$hh1->id}", ['head_member_id' => $outsider])->assertStatus(422);
 
         // Deleting the head member leaves no heads in the family
         $this->withHeaders($h)->deleteJson("/api/members/{$m1}")->assertOk();
-        $this->assertEquals(0, Member::where('is_head', true)->whereIn('household_id', [$hh1->id, $hh2->id])->count());
+        $this->assertEquals(0, Member::where('is_head', true)->where('family_id', $hh1->id)->count());
     }
 
-    public function test_wra_lists_women_15_to_49_scoped_and_official(): void {
+    public function test_wra_lists_women_10_to_49_scoped_and_official(): void {
         $bhw = $this->makeUser('bhw');
         $b1 = Barangay::first();
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
         $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
 
-        $fam = Family::create(['family_name' => 'WraFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-W', 'household_name' => 'WRA HH']);
-        $mk = fn($sex, $years, $fn) => Member::create(['household_id' => $hh->id, 'first_name' => $fn, 'last_name' => 'W', 'birth_date' => now()->subYears($years)->toDateString(), 'sex' => $sex, 'relationship' => 'Member', 'civil_status' => 'Single'])->id;
+        $fam = Household::create(['household_no' => 'HH-' . 'WraFam', 'household_name' => 'WraFam', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'WRA HH']);
+        $mk = fn($sex, $years, $fn) => Member::create(['family_id' => $hh->id, 'first_name' => $fn, 'last_name' => 'W', 'birth_date' => now()->subYears($years)->toDateString(), 'sex' => $sex, 'relationship' => 'Member', 'civil_status' => 'Single'])->id;
         $wraId = $mk('Female', 25, 'Wra');
         $teenId = $mk('Female', 17, 'Teen');
-        $mk('Female', 10, 'Kid');   // too young
-        $mk('Female', 55, 'Senior'); // too old
+        $mk('Female', 10, 'Kid');   // WRA band, but FP starts at 15
+        $mk('Female', 55, 'Senior'); // outside WRA
         $mk('Male', 30, 'Man');     // wrong sex
 
-        // Working list sees the two eligible women (10 and 55 fall outside 15-49)
-        $working = $this->withHeaders($h)->getJson('/api/wra?official=0')->assertOk()->json();
-        $this->assertEquals(2, $working['summary']['total']);
-        $this->assertEquals(1, $working['summary']['age_15_19']);
-        $this->assertEquals(1, $working['summary']['age_20_49']);
-        $this->assertEquals(25, collect($working['data'])->firstWhere('id', $wraId)['age_years']);
+        $fp = fn(int $memberId, array $over = []) => $this->actingAs($bhw, 'sanctum')
+            ->postJson('/api/deworming?type=family_planning', array_merge([
+                'member_id' => $memberId, 'calendar_year' => 2026, 'status' => 'User',
+                'method_used' => 'Pills', 'is_pregnant' => false,
+            ], $over))->assertCreated()->json('data');
+        $fpWra = $fp($wraId);
+        $fpTeen = $fp($teenId, ['status' => 'Non-user', 'method_used' => null, 'is_pregnant' => true]);
 
-        // Official list is empty until PHN receives
+        // Nothing official yet: the FP records are still working data.
         $this->assertEquals([], $this->withHeaders($h)->getJson('/api/wra')->assertOk()->json('data'));
 
-        // Receive one member -> official list shows exactly her
-        $phn = $this->makeUser('phn');
+        // Receive the household first (FP submission requires it), then the FP
+        // batch. WRA appears only after the PHN receives the FP survey.
+        $this->staffHead($b1->id);
+        $receive = function (array $items) use ($bhw, $b1) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b1->id, 'calendar_year' => 2026, 'items' => $items,
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->driveToReceived((int) $s['id']);
+        };
+        $receive([['record_type' => 'household', 'record_id' => $fam->id]]);
+        $this->assertEquals([], $this->withHeaders($h)->getJson('/api/wra')->assertOk()->json('data'));
+        $receive([
+            ['record_type' => 'family_planning', 'record_id' => $fpWra['id']],
+            ['record_type' => 'family_planning', 'record_id' => $fpTeen['id']],
+        ]);
+
+        $official = $this->withHeaders($h)->getJson('/api/wra?calendar_year=2026')->assertOk()->json();
+        $this->assertEqualsCanonicalizing([$wraId, $teenId], collect($official['data'])->pluck('id')->all());
+        $this->assertEquals(2, $official['summary']['total']);
+        $this->assertEquals(0, $official['summary']['age_10_14']);
+        $this->assertEquals(1, $official['summary']['age_15_19']);
+        $this->assertEquals(1, $official['summary']['age_20_49']);
+
+        $row = collect($official['data'])->firstWhere('id', $wraId);
+        $this->assertSame('User', $row['family_planning']['status']);
+        $this->assertSame('Pills', $row['family_planning']['method_used']);
+        $this->assertFalse($row['family_planning']['is_pregnant']);
+        $teen = collect($official['data'])->firstWhere('id', $teenId);
+        $this->assertSame('Non-user', $teen['family_planning']['status']);
+        $this->assertTrue($teen['family_planning']['is_pregnant']);
+    }
+
+    public function test_analytics_counts_official_coverage_and_eligibility(): void {
+        $bhw = $this->makeUser('bhw');
+        $b1 = Barangay::first();
+        $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $hh = Household::create(['household_no' => 'HH-AN', 'household_name' => 'Analytics', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $fam = Family::create(['household_id' => $hh->id, 'family_name' => 'Analytics Fam']);
+        $mk = fn(string $name, string $sex, int $years) => Member::create([
+            'family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'AN', 'sex' => $sex,
+            'birth_date' => now()->subYears($years)->toDateString(), 'relationship' => 'Member', 'civil_status' => 'Single',
+        ]);
+        $child6 = $mk('Six', 'Male', 6);
+        $child3 = $mk('Three', 'Female', 3);
+        $mother = $mk('Mother', 'Female', 30);
+        $woman = $mk('Woman', 'Female', 25);
+        $mk('Adult', 'Male', 40);
+
+        // FP records: one User, one Non-user. Both are women of reproductive age.
+        $fp = fn(Member $m, string $status) => $this->actingAs($bhw, 'sanctum')
+            ->postJson('/api/deworming?type=family_planning', [
+                'member_id' => $m->id, 'calendar_year' => 2026, 'status' => $status,
+            ])->assertCreated()->json('data');
+        $fpMother = $fp($mother, 'User');
+        $fpWoman = $fp($woman, 'Non-user');
+
+        $this->staffHead($b1->id);
+        $receive = function (array $items) use ($bhw, $b1) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b1->id, 'calendar_year' => 2026, 'items' => $items,
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->driveToReceived((int) $s['id']);
+        };
+        $receive([['record_type' => 'household', 'record_id' => $hh->id]]);
+        $receive([
+            ['record_type' => 'family_planning', 'record_id' => $fpMother['id']],
+            ['record_type' => 'family_planning', 'record_id' => $fpWoman['id']],
+        ]);
+
+        $a = $this->withHeaders(['Authorization' => 'Bearer ' . $bhw->createToken('a')->plainTextToken])
+            ->getJson('/api/analytics/summary?calendar_year=2026')->assertOk()->json('data');
+        $this->assertSame(1, $a['households']);
+        $this->assertSame(5, $a['members']);            // everyone in the received household
+        $this->assertSame(2, $a['deworming_eligible']); // child6 + child3
+        $this->assertSame(1, $a['vitamin_a_eligible']); // child3 only
+        $this->assertSame(2, $a['wra']);                // mother + woman
+        $this->assertSame(1, $a['family_planning']);    // mother is the User
+        $this->assertNotNull($child6->id);
+    }
+
+    public function test_deworming_and_vitamin_a_lists_are_generated_from_received_households(): void {
+        $bhw = $this->makeUser('bhw');
+        $b1 = Barangay::first();
+        $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $tok = $this->postJson('/api/login', ['username' => $bhw->username, 'password' => 'password'])->assertOk()->json('token');
+        $h = ['Authorization' => "Bearer {$tok}"];
+
+        $makeHousehold = function (string $no) use ($b1, $bhw) {
+            $hh = Household::create(['household_no' => $no, 'household_name' => $no, 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+            $fam = Family::create(['household_id' => $hh->id, 'family_name' => $no . ' Fam']);
+            return [$hh, $fam];
+        };
+        $mk = fn(Family $fam, string $name, int $years, int $months = 0) => Member::create([
+            'family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'DV',
+            'birth_date' => now()->subYears($years)->subMonths($months)->toDateString(),
+            'sex' => 'Female', 'relationship' => 'Child', 'civil_status' => 'Single',
+        ]);
+        [$fam, $family] = $makeHousehold('HH-DV-1');
+        $sixYears = $mk($family, 'Six', 6);
+        $threeYears = $mk($family, 'Three', 3);
+        $infant = $mk($family, 'Baby', 1, 3);
+        $mk($family, 'Adult', 25);
+        // A second household stays unreceived, so its eligible child must not leak.
+        [, $otherFamily] = $makeHousehold('HH-DV-2');
+        $otherKid = $mk($otherFamily, 'Unreceived', 5);
+
+        $list = fn(string $type, string $extra = '') => $this->withHeaders($h)
+            ->getJson("/api/eligible-members?type={$type}&calendar_year=2026{$extra}")->assertOk()->json('data');
+
+        $this->assertCount(0, $list('deworming'));
+
+        $this->staffHead($b1->id);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $b1->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'member', 'record_id' => $teenId]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
         ])->assertCreated()->json('data');
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$sub['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->driveToReceived((int) $sub['id']);
-        $official = $this->withHeaders($h)->getJson('/api/wra')->assertOk()->json('data');
-        $this->assertCount(1, $official);
-        $this->assertEquals($teenId, $official[0]['id']);
+
+        // Year + period are an "as of" view: a household received in March is
+        // on both 2026 semesters and remains on later years' rosters while the
+        // member is still inside the age window.
+        \App\Models\Submission::whereKey($sub['id'])->update(['received_at' => '2026-03-15 00:00:00']);
+        // The infant is 11 months in June (Vitamin A only) and turns 1 by
+        // December, so the same as-of view changes the roster as age grows.
+        $this->assertCount(2, $list('deworming', '&period=1'));
+        $this->assertCount(3, $list('deworming', '&period=2'));
+        $next = $this->withHeaders($h)
+            ->getJson('/api/eligible-members?type=deworming&calendar_year=2027&period=2')
+            ->assertOk()->json('data');
+        $this->assertCount(3, $next);
+        // By 2047 the children have aged out of the 1-19 window.
+        $this->assertSame([], $this->withHeaders($h)
+            ->getJson('/api/eligible-members?type=deworming&calendar_year=2047&period=2')
+            ->assertOk()->json('data'));
+
+        // Deworming: 1-19 whole years (all periods -> December reference).
+        $dew = $list('deworming');
+        $this->assertEqualsCanonicalizing([$sixYears->id, $threeYears->id, $infant->id], collect($dew)->pluck('id')->all());
+        // Vitamin A: 6-59 whole months.
+        $vit = $list('vitamin_a');
+        $this->assertEqualsCanonicalizing([$threeYears->id, $infant->id], collect($vit)->pluck('id')->all());
+        // The unreceived household never appears.
+        $this->assertNotContains($otherKid->id, collect($dew)->pluck('id')->all());
+        $this->assertNotContains($otherKid->id, collect($vit)->pluck('id')->all());
+
+        // Name search narrows the generated roster.
+        $this->assertCount(1, $list('deworming', '&search=Three'));
+        $this->assertSame([], $list('deworming', '&search=Nobody'));
     }
 
     public function test_per_role_dashboards(): void {
@@ -1092,10 +1265,12 @@ public function test_sync_dedup_natural_keys(): void {
         $phn = $this->makeUser('phn');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $rhm->clusters()->attach($barangay->cluster_id);
 
-        $fam = Family::create(['family_name' => 'Santos', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-9', 'household_name' => 'Santos']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Santos', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Santos', 'household_name' => 'Santos', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Santos']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Santos', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
 
         $tBhw = $bhw->createToken('t')->plainTextToken;
         $sub = $this->withToken($tBhw)->postJson('/api/submissions', [
@@ -1125,9 +1300,9 @@ public function test_sync_dedup_natural_keys(): void {
         $head->barangays()->attach($barangay->id, ['purok' => null]);
         $rhm->clusters()->attach($barangay->cluster_id);
 
-        $fam = Family::create(['family_name' => 'Routing', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-R', 'household_name' => 'Routing HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'R', 'last_name' => 'Routing', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Routing', 'household_name' => 'Routing', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Routing HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'R', 'last_name' => 'Routing', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1178,9 +1353,9 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
         $rhm->clusters()->attach($barangay->cluster_id);
-        $fam = Family::create(['family_name' => 'Staged', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-S1', 'household_name' => 'Staged']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'S', 'last_name' => 'Staged', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Staged', 'household_name' => 'Staged', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Staged']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'S', 'last_name' => 'Staged', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1212,15 +1387,15 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw = $this->makeUser('bhw');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-14', 'household_name' => 'Dela Cruz HH']);
-        $mk = fn($n) => Member::create(['household_id' => $hh->id, 'first_name' => $n, 'last_name' => 'D', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single'])->id;
+        $fam = Household::create(['household_no' => 'HH-14', 'household_name' => 'Dela Cruz', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Dela Cruz HH']);
+        $mk = fn($n) => Member::create(['family_id' => $hh->id, 'first_name' => $n, 'last_name' => 'D', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single'])->id;
         $m1 = $mk('Ana'); $m2 = $mk('Ben'); $m3 = $mk('Cara');
 
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [
-                ['record_type' => 'household', 'record_id' => $hh->id],
+                ['record_type' => 'household', 'record_id' => $fam->id],
                 ['record_type' => 'member', 'record_id' => $m1],
                 ['record_type' => 'member', 'record_id' => $m2],
                 ['record_type' => 'member', 'record_id' => $m3],
@@ -1232,7 +1407,7 @@ public function test_sync_dedup_natural_keys(): void {
         $this->assertSame(3, $row['summary']['members']);
         $this->assertSame(1, $row['summary']['household_count']);
         $this->assertSame(['HH-14'], $row['summary']['household_numbers']);
-        $this->assertSame(['Dela Cruz'], $row['summary']['family_names']);
+        $this->assertSame(['Dela Cruz'], $row['summary']['household_names']);
     }
 
     // ?status= takes a comma list so a client can find every submission it
@@ -1243,9 +1418,9 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'Multi', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-M1', 'household_name' => 'M1']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'M', 'last_name' => 'Multi', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Multi', 'household_name' => 'Multi', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'M1']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'M', 'last_name' => 'Multi', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $new = fn() => $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1273,12 +1448,12 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'Twin', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-T1', 'household_name' => 'Twin HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'T', 'last_name' => 'Twin', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Twin', 'household_name' => 'Twin', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Twin HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'T', 'last_name' => 'Twin', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $payload = [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $hh->id], ['record_type' => 'member', 'record_id' => $mem->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id], ['record_type' => 'member', 'record_id' => $mem->id]],
         ];
 
         $old = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', $payload)->assertCreated()->json('data');
@@ -1314,20 +1489,22 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'Distinct', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $a = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-A', 'household_name' => 'A']);
-        $b = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-B', 'household_name' => 'B']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Distinct', 'household_name' => 'Distinct', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $a = Family::create(['household_id' => $fam->id, 'family_name' => 'A']);
+        $b = Family::create(['household_id' => $fam->id, 'family_name' => 'B']);
+        $ma = Member::create(['family_id' => $a->id, 'first_name' => 'A', 'last_name' => 'Kid', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Female', 'relationship' => 'Daughter', 'civil_status' => 'Single']);
+        $mb = Member::create(['family_id' => $b->id, 'first_name' => 'B', 'last_name' => 'Kid', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Female', 'relationship' => 'Daughter', 'civil_status' => 'Single']);
 
         $one = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $a->id]],
+            'items' => [['record_type' => 'member', 'record_id' => $ma->id]],
         ])->assertCreated()->json('data');
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$one['id']}/transition", ['action' => 'submit'])->assertOk();
         $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$one['id']}/transition", ['action' => 'reject', 'remarks' => 'x'])->assertOk();
 
         $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $b->id]],
+            'items' => [['record_type' => 'member', 'record_id' => $mb->id]],
         ])->assertCreated();
 
         $this->assertFalse(Submission::find($one['id'])->isSuperseded());
@@ -1343,9 +1520,11 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'TwoChoice', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-2C', 'household_name' => 'Two Choice']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'T', 'last_name' => 'Choice', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $rhm = $this->makeUser('rhm');
+        $rhm->clusters()->attach($barangay->cluster_id);
+        $fam = Household::create(['household_no' => 'HH-' . 'TwoChoice', 'household_name' => 'TwoChoice', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Two Choice']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'T', 'last_name' => 'Choice', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1374,9 +1553,9 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
 
-        $fam = Family::create(['family_name' => 'RejectMe', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-X', 'household_name' => 'Reject HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'X', 'last_name' => 'Reject', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'RejectMe', 'household_name' => 'RejectMe', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Reject HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'X', 'last_name' => 'Reject', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1407,13 +1586,13 @@ public function test_sync_dedup_natural_keys(): void {
         $bhw = $this->makeUser('bhw');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Hydrate', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-77', 'household_name' => 'Hydrate HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'Hydra', 'last_name' => 'Rate', 'birth_date' => now()->subYears(4)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Hydrate', 'household_name' => 'Hydrate', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Hydrate HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'Hydra', 'last_name' => 'Rate', 'birth_date' => now()->subYears(4)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [
-                ['record_type' => 'household', 'record_id' => $hh->id],
+                ['record_type' => 'household', 'record_id' => $fam->id],
                 ['record_type' => 'member', 'record_id' => $mem->id],
             ],
         ])->assertCreated()->json('data');
@@ -1422,23 +1601,25 @@ public function test_sync_dedup_natural_keys(): void {
         $this->assertCount(2, $show['records']);
         foreach ($show['records'] as $r) {
             $this->assertFalse($r['missing'] ?? false);
-            $this->assertSame($hh->id, $r['household_id']);
-            $this->assertSame($fam->id, $r['family_id']);
+            $this->assertSame($fam->id, $r['household_id']);
         }
         $memberRow = collect($show['records'])->firstWhere('record_type', 'member');
+        $this->assertSame($hh->id, $memberRow['family_id']);
         $this->assertSame('Hydra', $memberRow['detail']['first_name']);
         $this->assertSame($mem->id, $memberRow['member_id']);
         $hhRow = collect($show['records'])->firstWhere('record_type', 'household');
-        $this->assertSame('HH-77', $hhRow['detail']['household_no']);
+        $this->assertNull($hhRow['family_id']);
+        $this->assertSame('HH-Hydrate', $hhRow['detail']['household_no']);
     }
     public function test_returned_submission_can_be_resubmitted(): void {
         $bhw = $this->makeUser('bhw');
         $head = $this->makeUser('bhw-head');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
-        $fam = Family::create(['family_name' => 'Returned', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-B', 'household_name' => 'Returned HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'B', 'last_name' => 'Back', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $fam = Household::create(['household_no' => 'HH-' . 'Returned', 'household_name' => 'Returned', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Natural', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Returned HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'B', 'last_name' => 'Back', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1449,11 +1630,154 @@ public function test_sync_dedup_natural_keys(): void {
         $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'return', 'remarks' => 'Fix the birth date'])->assertOk();
         $this->assertSame('returned', Submission::find($id)->status);
 
-        // Back on the BHW Head's desk (stage returns to 'BHW Head') while the
-        // BHW corrects and resubmits.
-        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonPath('data.0.status', 'returned');
+        // A returned batch belongs to the BHW again and leaves the Head's
+        // queue until it is resubmitted.
+        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonCount(0, 'data');
+        $this->actingAs($bhw, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonPath('data.0.status', 'returned');
         $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
         $this->assertSame('submitted', Submission::find($id)->status);
+        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonPath('data.0.status', 'submitted');
+    }
+
+    public function test_returned_submission_keeps_submitted_snapshot_until_resubmitted(): void {
+        $bhw = $this->makeUser('bhw');
+        $head = $this->makeUser('bhw-head');
+        $rhm = $this->makeUser('rhm');
+        $phn = $this->makeUser('phn');
+        $barangay = Barangay::first();
+        $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $rhm->clusters()->attach($barangay->cluster_id);
+
+        $fam = Household::create(['household_no' => 'HH-SNAP', 'household_name' => 'Snapshot', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Snapshot HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'Before', 'last_name' => 'Snapshot', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+
+        $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+            'barangay_id' => $barangay->id, 'calendar_year' => 2026,
+            'items' => [
+                ['record_type' => 'household', 'record_id' => $fam->id],
+                ['record_type' => 'member', 'record_id' => $mem->id],
+            ],
+        ])->assertCreated()->json('data');
+        $id = (int) $sub['id'];
+        $this->assertSame(0, SubmissionSnapshot::where('submission_id', $id)->count());
+
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
+        $this->assertSame(2, SubmissionSnapshot::where('submission_id', $id)->where('version', 1)->count());
+
+        $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'return', 'remarks' => 'Fix the name'])->assertOk();
+        $this->assertSame(2, SubmissionSnapshot::where('submission_id', $id)->count());
+
+        Member::whereKey($mem->id)->update(['first_name' => 'After']);
+        Household::whereKey($fam->id)->update(['household_name' => 'Snapshot Changed']);
+
+        $returned = $this->actingAs($bhw, 'sanctum')->getJson("/api/submissions/{$id}")->assertOk()->json('data');
+        $returnedMember = collect($returned['records'])->firstWhere('record_type', 'member');
+        $returnedHousehold = collect($returned['records'])->firstWhere('record_type', 'household');
+        $this->assertSame('Before', $returnedMember['detail']['first_name']);
+        $this->assertSame('Snapshot', $returnedHousehold['household_name']);
+
+        $returnedRow = $this->actingAs($bhw, 'sanctum')->getJson('/api/submissions')->assertOk()->json('data.0');
+        $this->assertSame(['Snapshot'], $returnedRow['summary']['household_names']);
+        $this->assertSame(['HH-SNAP'], $returnedRow['summary']['household_numbers']);
+
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
+        $this->assertSame(2, SubmissionSnapshot::where('submission_id', $id)->where('version', 2)->count());
+
+        $resubmitted = $this->actingAs($bhw, 'sanctum')->getJson("/api/submissions/{$id}")->assertOk()->json('data');
+        $resubmittedMember = collect($resubmitted['records'])->firstWhere('record_type', 'member');
+        $resubmittedHousehold = collect($resubmitted['records'])->firstWhere('record_type', 'household');
+        $this->assertSame('After', $resubmittedMember['detail']['first_name']);
+        $this->assertSame('Snapshot Changed', $resubmittedHousehold['household_name']);
+
+        Member::whereKey($mem->id)->update(['first_name' => 'Received Live']);
+        $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'forward'])->assertOk();
+        $this->actingAs($rhm, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'forward'])->assertOk();
+        $this->actingAs($phn, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'receive'])->assertOk();
+
+        $received = $this->actingAs($phn, 'sanctum')->getJson("/api/submissions/{$id}")->assertOk()->json('data');
+        $receivedMember = collect($received['records'])->firstWhere('record_type', 'member');
+        $this->assertSame('Received Live', $receivedMember['detail']['first_name']);
+        $this->assertTrue(\App\Services\OfficialScope::isReceived('member', $mem->id));
+        $this->assertSame('After', Submission::find($id)->snapshots()->where('version', 2)->get()->firstWhere('record_type', 'member')->data['detail']['first_name']);
+        $this->actingAs($bhw, 'sanctum')->deleteJson("/api/submissions/{$id}")->assertStatus(422);
+    }
+
+    public function test_bhw_can_delete_returned_submission_and_records_remain(): void {
+        $bhw = $this->makeUser('bhw');
+        $head = $this->makeUser('bhw-head');
+        $barangay = Barangay::first();
+        $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $fam = Household::create(['household_no' => 'HH-DEL', 'household_name' => 'Delete', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Delete HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'Keep', 'last_name' => 'Me', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+            'barangay_id' => $barangay->id, 'calendar_year' => 2026,
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id], ['record_type' => 'member', 'record_id' => $mem->id]],
+        ])->assertCreated()->json('data');
+        $id = (int) $sub['id'];
+
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
+        $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'return', 'remarks' => 'Remove this batch'])->assertOk();
+        $this->actingAs($bhw, 'sanctum')->deleteJson("/api/submissions/{$id}")->assertOk();
+
+        $this->assertDatabaseMissing('submissions', ['id' => $id]);
+        $this->assertDatabaseMissing('submission_items', ['submission_id' => $id]);
+        $this->assertDatabaseMissing('submission_actions', ['submission_id' => $id]);
+        $this->assertDatabaseMissing('submission_snapshots', ['submission_id' => $id]);
+        $this->assertDatabaseMissing('notifications', ['submission_id' => $id]);
+        $this->assertDatabaseHas('households', ['id' => $fam->id]);
+        $this->assertDatabaseHas('families', ['id' => $hh->id]);
+        $this->assertDatabaseHas('members', ['id' => $mem->id]);
+        $this->actingAs($bhw, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_bhw_can_cancel_submitted_submission_before_head_review(): void {
+        $bhw = $this->makeUser('bhw');
+        $other = $this->makeUser('bhw');
+        $head = $this->makeUser('bhw-head');
+        $barangay = Barangay::first();
+        $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $other->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $fam = Household::create(['household_no' => 'HH-CAN', 'household_name' => 'Cancel', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Cancel HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'Can', 'last_name' => 'Cel', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+            'barangay_id' => $barangay->id, 'calendar_year' => 2026,
+            'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
+        ])->assertCreated()->json('data');
+        $id = (int) $sub['id'];
+
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
+        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonPath('data.0.id', $id);
+        $this->actingAs($other, 'sanctum')->deleteJson("/api/submissions/{$id}")->assertStatus(403);
+        $this->actingAs($bhw, 'sanctum')->deleteJson("/api/submissions/{$id}")->assertOk();
+        $this->assertDatabaseMissing('submissions', ['id' => $id]);
+        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_bhw_head_queue_hides_returned_submissions(): void {
+        $bhw = $this->makeUser('bhw');
+        $head = $this->makeUser('bhw-head');
+        $barangay = Barangay::first();
+        $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $fam = Household::create(['household_no' => 'HH-RH', 'household_name' => 'Returned Head', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Returned Head HH']);
+        $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+            'barangay_id' => $barangay->id, 'calendar_year' => 2026,
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
+        ])->assertCreated()->json('data');
+        $id = (int) $sub['id'];
+
+        $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'submit'])->assertOk();
+        $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$id}/transition", ['action' => 'return', 'remarks' => 'Back to BHW'])->assertOk();
+
+        $this->actingAs($head, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonCount(0, 'data');
+        $this->actingAs($bhw, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonPath('data.0.id', $id);
     }
 
     public function test_username_is_required_and_unique(): void {
@@ -1669,9 +1993,11 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'RhmOnly', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-RF', 'household_name' => 'RHM Forward']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'R', 'last_name' => 'Fwd', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $rhm->clusters()->attach($barangay->cluster_id);
+        $rhmHead->clusters()->attach($barangay->cluster_id);
+        $fam = Household::create(['household_no' => 'HH-' . 'RhmOnly', 'household_name' => 'RhmOnly', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'RHM Forward']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'R', 'last_name' => 'Fwd', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $build = fn() => (int) $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
             'items' => [['record_type' => 'member', 'record_id' => $mem->id]],
@@ -1717,12 +2043,13 @@ public function test_sync_dedup_natural_keys(): void {
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
         $head->barangays()->attach($barangay->id, ['purok' => null]);
-        $fam = Family::create(['family_name' => 'Official', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-OF', 'household_name' => 'Official HH']);
-        $mem = Member::create(['household_id' => $hh->id, 'first_name' => 'O', 'last_name' => 'Ficial', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $rhm->clusters()->attach($barangay->cluster_id);
+        $fam = Household::create(['household_no' => 'HH-' . 'Official', 'household_name' => 'Official', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Official HH']);
+        $mem = Member::create(['family_id' => $hh->id, 'first_name' => 'O', 'last_name' => 'Ficial', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
         $sub = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $hh->id], ['record_type' => 'member', 'record_id' => $mem->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id], ['record_type' => 'member', 'record_id' => $mem->id]],
         ])->assertCreated()->json('data');
         $id = (int) $sub['id'];
 
@@ -1737,7 +2064,7 @@ public function test_sync_dedup_natural_keys(): void {
         // Gone from the queue, and visible as an official record instead.
         $this->actingAs($phn, 'sanctum')->getJson('/api/submissions')->assertOk()->assertJsonCount(0, 'data');
         $records = $this->actingAs($phn, 'sanctum')->getJson('/api/records')->assertOk()->json('data');
-        $this->assertContains($hh->id, collect($records)->pluck('record_id')->all());
+        $this->assertContains($fam->id, collect($records)->pluck('record_id')->all());
     }
 
     // Official records are locked, so history comes from the household's
@@ -1749,20 +2076,22 @@ public function test_sync_dedup_natural_keys(): void {
         $phn = $this->makeUser('phn');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $rhm->clusters()->attach($barangay->cluster_id);
 
         // Same household recorded in two calendar years, both made official.
         $makeYear = function (int $year, string $size) use ($barangay, $bhw) {
-            $fam = Family::create(['family_name' => 'History', 'purok' => 'Purok 1', 'calendar_year' => $year, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-            $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-H1', 'household_name' => 'History HH', 'is_4ps' => $size === 'big']);
-            Member::create(['household_id' => $hh->id, 'first_name' => 'H', 'last_name' => 'Story', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
-            return $hh;
+            $fam = Household::create(['household_no' => 'HH-' . 'History', 'household_name' => 'History', 'purok' => 'Purok 1', 'calendar_year' => $year, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+            $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'History HH', 'is_4ps' => $size === 'big']);
+            Member::create(['family_id' => $hh->id, 'first_name' => 'H', 'last_name' => 'Story', 'birth_date' => now()->subYears(20)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+            return $fam;
         };
         $lastYear = $makeYear(2025, 'small');
         $thisYear = $makeYear(2026, 'big');
 
         $submit = function ($hh) use ($bhw, $barangay, $head, $rhm, $phn) {
             $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
-                'barangay_id' => $barangay->id, 'calendar_year' => $hh->family->calendar_year,
+                'barangay_id' => $barangay->id, 'calendar_year' => $hh->calendar_year,
                 'items' => [['record_type' => 'household', 'record_id' => $hh->id]],
             ])->assertCreated()->json('data');
             foreach ([[$bhw, 'submit'], [$head, 'forward'], [$rhm, 'forward'], [$phn, 'receive']] as [$actor, $action]) {
@@ -1774,7 +2103,7 @@ public function test_sync_dedup_natural_keys(): void {
 
         $res = $this->actingAs($phn, 'sanctum')->getJson("/api/records/household/{$thisYear->id}")->assertOk()->json();
         $this->assertSame($thisYear->id, $res['data']['record_id']);
-        $this->assertSame('barangay + household number + family name', $res['history']['matched_by']);
+        $this->assertSame('barangay + household number', $res['history']['matched_by']);
 
         $years = collect($res['history']['years']);
         $this->assertCount(2, $years);
@@ -1794,19 +2123,23 @@ public function test_sync_dedup_natural_keys(): void {
         $mine = Barangay::first();
         $theirs = Barangay::where('id', '!=', $mine->id)->first();
         $bhw->barangays()->attach($mine->id, ['purok' => 'Purok 1']);
+        $otherBhw = $this->makeUser('bhw');
+        $otherBhw->barangays()->attach($theirs->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($theirs->id, ['purok' => null]);
+        $rhm->clusters()->attach($theirs->cluster_id);
 
-        $fam = Family::create(['family_name' => 'Scoped', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $theirs->id, 'cluster_id' => $theirs->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-SC', 'household_name' => 'Other barangay']);
-        $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+        $fam = Household::create(['household_no' => 'HH-' . 'Scoped', 'household_name' => 'Scoped', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $theirs->id, 'cluster_id' => $theirs->cluster_id, 'created_by' => $otherBhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Other barangay']);
+        $s = $this->actingAs($otherBhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $theirs->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $hh->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
         ])->assertCreated()->json('data');
-        foreach ([[$bhw, 'submit'], [$head, 'forward'], [$rhm, 'forward'], [$phn, 'receive']] as [$actor, $action]) {
+        foreach ([[$otherBhw, 'submit'], [$head, 'forward'], [$rhm, 'forward'], [$phn, 'receive']] as [$actor, $action]) {
             $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => $action])->assertOk();
         }
 
-        $this->actingAs($phn, 'sanctum')->getJson("/api/records/household/{$hh->id}")->assertOk();
-        $this->actingAs($bhw, 'sanctum')->getJson("/api/records/household/{$hh->id}")->assertStatus(404);
+        $this->actingAs($phn, 'sanctum')->getJson("/api/records/household/{$fam->id}")->assertOk();
+        $this->actingAs($bhw, 'sanctum')->getJson("/api/records/household/{$fam->id}")->assertStatus(404);
     }
 
     // Opening a record must list its household's members with their details and
@@ -1818,23 +2151,26 @@ public function test_sync_dedup_natural_keys(): void {
         $phn = $this->makeUser('phn');
         $barangay = Barangay::first();
         $bhw->barangays()->attach($barangay->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($barangay->id, ['purok' => null]);
+        $rhm->clusters()->attach($barangay->cluster_id);
 
-        $fam = Family::create(['family_name' => 'Browse', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-BR', 'household_name' => 'Browse HH']);
-        $ana = Member::create(['household_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Browse', 'birth_date' => now()->subYears(8)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married', 'philhealth_id' => 'PH-1', 'is_head' => true]);
-        $ben = Member::create(['household_id' => $hh->id, 'first_name' => 'Ben', 'last_name' => 'Browse', 'birth_date' => now()->subYears(40)->toDateString(), 'sex' => 'Male', 'relationship' => 'Spouse', 'civil_status' => 'Married']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Browse', 'household_name' => 'Browse', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $barangay->id, 'cluster_id' => $barangay->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Browse HH']);
+        $ana = Member::create(['family_id' => $hh->id, 'first_name' => 'Ana', 'last_name' => 'Browse', 'birth_date' => now()->subYears(8)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married', 'philhealth_id' => 'PH-1', 'is_head' => true]);
+        $ben = Member::create(['family_id' => $hh->id, 'first_name' => 'Ben', 'last_name' => 'Browse', 'birth_date' => now()->subYears(40)->toDateString(), 'sex' => 'Male', 'relationship' => 'Spouse', 'civil_status' => 'Married']);
         DewormingRecord::create(['member_id' => $ana->id, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole', 'quantity' => '1 tab', 'calendar_year' => 2026, 'barangay_id' => $barangay->id]);
         FamilyPlanningRecord::create(['member_id' => $ana->id, 'calendar_year' => 2026, 'status' => 'User', 'method_used' => 'Pills', 'number_of_children' => 2, 'barangay_id' => $barangay->id]);
 
         $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
             'barangay_id' => $barangay->id, 'calendar_year' => 2026,
-            'items' => [['record_type' => 'household', 'record_id' => $hh->id]],
+            'items' => [['record_type' => 'household', 'record_id' => $fam->id]],
         ])->assertCreated()->json('data');
         foreach ([[$bhw, 'submit'], [$head, 'forward'], [$rhm, 'forward'], [$phn, 'receive']] as [$actor, $action]) {
             $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => $action])->assertOk();
         }
-
-        $res = $this->actingAs($phn, 'sanctum')->getJson("/api/records/household/{$hh->id}")->assertOk()->json();
+        // D/V reads are official once the household is received; the dose needs
+        // no submission of its own.
+        $res = $this->actingAs($phn, 'sanctum')->getJson("/api/records/household/{$fam->id}")->assertOk()->json();
         $members = collect($res['household']['members']);
         $this->assertCount(2, $members);
 
@@ -1861,10 +2197,12 @@ public function test_sync_dedup_natural_keys(): void {
         $rhm = $this->makeUser('rhm');
         $phn = $this->makeUser('phn');
         $bhw->barangays()->attach(Barangay::pluck('id')->all(), ['purok' => 'P1']);
+        $head->barangays()->attach(Barangay::pluck('id')->all(), ['purok' => null]);
+        $rhm->clusters()->attach(Cluster::pluck('id')->all());
 
         $receive = function (Household $hh) use ($bhw, $head, $rhm, $phn) {
             $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
-                'barangay_id' => $hh->family->barangay_id, 'calendar_year' => 2026,
+                'barangay_id' => $hh->barangay_id, 'calendar_year' => 2026,
                 'items' => [['record_type' => 'household', 'record_id' => $hh->id]],
             ])->assertCreated()->json('data');
             foreach ([[$bhw, 'submit'], [$head, 'forward'], [$rhm, 'forward'], [$phn, 'receive']] as [$actor, $action]) {
@@ -1873,10 +2211,10 @@ public function test_sync_dedup_natural_keys(): void {
         };
 
         $make = function (Barangay $b, string $name) use ($receive, $bhw) {
-            $fam = Family::create(['family_name' => $name, 'purok' => 'P1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id, 'created_by' => $bhw->id]);
-            $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-' . $b->id, 'household_name' => $name . ' HH']);
-            $receive($hh);
-            return $hh;
+            $fam = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => 'P1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id, 'created_by' => $bhw->id]);
+            $hh = Family::create(['household_id' => $fam->id, 'family_name' => $name . ' HH']);
+            $receive($fam);
+            return $fam;
         };
 
         $b1 = Barangay::first();
@@ -1905,6 +2243,215 @@ public function test_sync_dedup_natural_keys(): void {
         $this->assertEquals([$h1->id], $idsFor("barangay_ids={$b1->id},{$b1->id},0"));
     }
 
+    // RHM and PHN review across several barangays, so their queues accept a
+    // multi-barangay filter. The filter only ever narrows their existing scope;
+    // older single ?barangay_id= callers keep working.
+    public function test_review_queues_filter_multiple_barangays(): void {
+        $bhw = $this->makeUser('bhw');
+        $head = $this->makeUser('bhw-head');
+        $rhmAll = $this->makeUser('rhm');
+        $rhmOne = $this->makeUser('rhm');
+        $phn = $this->makeUser('phn');
+        $bhw->barangays()->attach(Barangay::pluck('id')->all(), ['purok' => 'P1']);
+        $head->barangays()->attach(Barangay::pluck('id')->all(), ['purok' => null]);
+        $rhmAll->clusters()->attach(Cluster::pluck('id')->all());
+
+        $b1 = Barangay::first();
+        // A different cluster, so a cluster-scoped RHM cannot see b2.
+        $b2 = Barangay::where('cluster_id', '!=', $b1->cluster_id)->first();
+        $rhmOne->clusters()->attach($b1->cluster_id);
+
+        $make = function (Barangay $b, string $name) use ($bhw, $head) {
+            $hh = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => 'P1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id, 'created_by' => $bhw->id]);
+            $fam = Family::create(['household_id' => $hh->id, 'family_name' => $name . ' HH']);
+            $mother = Member::create(['family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'Mother', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
+            $child = Member::create(['family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'Child', 'birth_date' => now()->subYears(6)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single']);
+            DewormingRecord::create(['member_id' => $child->id, 'date_given' => '2026-03-01', 'round' => 1, 'deworming_type' => 'Albendazole', 'quantity' => '1', 'calendar_year' => 2026, 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id]);
+            $fp = $this->actingAs($bhw, 'sanctum')->postJson('/api/deworming?type=family_planning', [
+                'member_id' => $mother->id, 'calendar_year' => 2026, 'status' => 'User',
+                'method_used' => 'Pills', 'is_pregnant' => false,
+            ])->assertCreated()->json('data');
+            // Leave the household batch at the RHM desk so the queue filter can
+            // be checked before the chain completes.
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b->id, 'calendar_year' => 2026,
+                'items' => [
+                    ['record_type' => 'household', 'record_id' => $hh->id],
+                    ['record_type' => 'member', 'record_id' => $mother->id],
+                    ['record_type' => 'member', 'record_id' => $child->id],
+                ],
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'forward'])->assertOk();
+            return [$hh, $s, $fp];
+        };
+        [$h1, $s1, $fp1] = $make($b1, 'First');
+        [$h2, $s2, $fp2] = $make($b2, 'Second');
+
+        $subIds = fn(User $u, string $qs) => collect($this->actingAs($u, 'sanctum')
+            ->getJson('/api/submissions?' . $qs)->assertOk()->json('data'))->pluck('id')->sort()->values()->all();
+        $bothSubs = collect([$s1['id'], $s2['id']])->sort()->values()->all();
+        $this->assertEquals($bothSubs, $subIds($rhmAll, "barangay_ids={$b1->id},{$b2->id}"));
+        $this->assertEquals($bothSubs, $subIds($rhmAll, "barangay_ids[]={$b1->id}&barangay_ids[]={$b2->id}"));
+        $this->assertEquals([$s1['id']], $subIds($rhmAll, "barangay_id={$b1->id}"));
+        // An out-of-scope id in the filter is dropped, never honoured.
+        $this->assertEquals([$s1['id']], $subIds($rhmOne, "barangay_ids={$b1->id},{$b2->id}"));
+
+        // Finish the household chain, then submit and receive the FP surveys.
+        foreach ([$s1, $s2] as $s) {
+            $this->actingAs($rhmAll, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'forward'])->assertOk();
+            $this->actingAs($phn, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'receive'])->assertOk();
+        }
+        foreach ([[$fp1, $b1], [$fp2, $b2]] as [$fp, $b]) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b->id, 'calendar_year' => 2026,
+                'items' => [['record_type' => 'family_planning', 'record_id' => $fp['id']]],
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->actingAs($head, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'forward'])->assertOk();
+            $this->actingAs($rhmAll, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'forward'])->assertOk();
+            $this->actingAs($phn, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'receive'])->assertOk();
+        }
+
+        $hhIds = fn(User $u, string $qs) => collect($this->actingAs($u, 'sanctum')
+            ->getJson('/api/households?calendar_year=2026&per_page=50&' . $qs)->assertOk()->json('data'))->pluck('id')->sort()->values()->all();
+        $bothHh = collect([$h1->id, $h2->id])->sort()->values()->all();
+        $this->assertEquals($bothHh, $hhIds($phn, "barangay_ids={$b1->id},{$b2->id}"));
+        $this->assertEquals([$h1->id], $hhIds($phn, "barangay_id={$b1->id}"));
+        $this->assertEquals([$h1->id], $hhIds($rhmOne, "barangay_ids={$b1->id},{$b2->id}"));
+
+        $serviceIds = fn(string $type, string $qs) => collect($this->actingAs($phn, 'sanctum')
+            ->getJson("/api/deworming?type={$type}&calendar_year=2026&per_page=50&{$qs}")->assertOk()->json('data'))
+            ->pluck('barangay_id')->sort()->values()->all();
+        $this->assertEquals([$b1->id, $b2->id], $serviceIds('deworming', "barangay_ids={$b1->id},{$b2->id}"));
+        $this->assertEquals([$b2->id], $serviceIds('deworming', "barangay_id={$b2->id}"));
+        $this->assertEquals([$b2->id], $serviceIds('family_planning', "barangay_ids[]={$b2->id}"));
+
+        $wra = fn(string $qs) => $this->actingAs($phn, 'sanctum')
+            ->getJson('/api/wra?calendar_year=2026&' . $qs)->assertOk()->json();
+        $bothWra = $wra("barangay_ids={$b1->id},{$b2->id}");
+        $this->assertCount(2, $bothWra['data']);
+        $this->assertSame(2, $bothWra['summary']['total']);
+        $oneWra = $wra("barangay_id={$b2->id}");
+        $this->assertCount(1, $oneWra['data']);
+        $this->assertSame('Second', $oneWra['data'][0]['first_name']);
+    }
+
+    // The family planning queue and the WRA roster can be narrowed to FP users
+    // or non-users. Any other value is ignored rather than emptying the list.
+    public function test_family_planning_and_wra_can_filter_by_user_status(): void {
+        $b = Barangay::first();
+        $bhw = $this->makeUser('bhw');
+        $bhw->barangays()->attach($b->id, ['purok' => 'Purok 1']);
+        $this->staffHead($b->id);
+
+        $hh = Household::create(['household_no' => 'HH-Status', 'household_name' => 'Status', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id, 'created_by' => $bhw->id]);
+        $fam = Family::create(['household_id' => $hh->id, 'family_name' => 'Status HH']);
+        $mk = fn(string $name, int $years) => Member::create(['family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'Status', 'birth_date' => now()->subYears($years)->toDateString(), 'sex' => 'Female', 'relationship' => 'Member', 'civil_status' => 'Married'])->id;
+        $userId = $mk('User', 25);
+        $nonId = $mk('Non', 30);
+
+        $fp = fn(int $memberId, string $status) => $this->actingAs($bhw, 'sanctum')
+            ->postJson('/api/deworming?type=family_planning', [
+                'member_id' => $memberId, 'calendar_year' => 2026, 'status' => $status,
+                'method_used' => $status === 'User' ? 'Pills' : null, 'is_pregnant' => false,
+            ])->assertCreated()->json('data');
+        $fpUser = $fp($userId, 'User');
+        $fpNon = $fp($nonId, 'Non-user');
+
+        $receive = function (array $items) use ($bhw, $b) {
+            $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                'barangay_id' => $b->id, 'calendar_year' => 2026, 'items' => $items,
+            ])->assertCreated()->json('data');
+            $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+            $this->driveToReceived((int) $s['id']);
+        };
+        $receive([
+            ['record_type' => 'household', 'record_id' => $hh->id],
+            ['record_type' => 'member', 'record_id' => $userId],
+            ['record_type' => 'member', 'record_id' => $nonId],
+        ]);
+        $receive([
+            ['record_type' => 'family_planning', 'record_id' => $fpUser['id']],
+            ['record_type' => 'family_planning', 'record_id' => $fpNon['id']],
+        ]);
+
+        $phn = $this->makeUser('phn');
+        $fpRows = fn(string $qs) => collect($this->actingAs($phn, 'sanctum')
+            ->getJson('/api/deworming?type=family_planning&calendar_year=2026&per_page=50' . $qs)->assertOk()->json('data'));
+
+        $this->assertCount(2, $fpRows(''));
+        $onlyUser = $fpRows('&status=User');
+        $this->assertCount(1, $onlyUser);
+        $this->assertSame('User', $onlyUser[0]['status']);
+        $this->assertSame($userId, $onlyUser[0]['member_id']);
+        $this->assertCount(1, $fpRows('&status=Non-user'));
+        $this->assertCount(2, $fpRows('&status=Whatever'));
+
+        $wra = fn(string $qs) => $this->actingAs($phn, 'sanctum')
+            ->getJson('/api/wra?calendar_year=2026&' . $qs)->assertOk()->json();
+        $onlyUserWra = $wra('status=User');
+        $this->assertCount(1, $onlyUserWra['data']);
+        $this->assertSame('User', $onlyUserWra['data'][0]['family_planning']['status']);
+        $this->assertSame(1, $onlyUserWra['summary']['total']);
+        $onlyNonWra = $wra('status=Non-user');
+        $this->assertCount(1, $onlyNonWra['data']);
+        $this->assertSame(1, $onlyNonWra['summary']['total']);
+        $this->assertCount(2, $wra('status=Whatever')['data']);
+    }
+
+    // Family planning records belong to a household, so an RHM or RHM Head may
+    // only read the clusters they cover. The row also names its barangay so a
+    // reviewer can tell several clusters apart without opening each survey.
+    public function test_family_planning_list_is_scoped_to_the_callers_cluster(): void {
+        $bhw = $this->makeUser('bhw');
+        $bhw->barangays()->attach(Barangay::pluck('id')->all(), ['purok' => 'P1']);
+        $b1 = Barangay::first();
+        $b2 = Barangay::where('cluster_id', '!=', $b1->cluster_id)->first();
+
+        $make = function (Barangay $b, string $name) use ($bhw) {
+            $this->staffHead($b->id);
+            $hh = Household::create(['household_no' => 'HH-' . $name, 'household_name' => $name, 'purok' => 'P1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b->id, 'cluster_id' => $b->cluster_id, 'created_by' => $bhw->id]);
+            $fam = Family::create(['household_id' => $hh->id, 'family_name' => $name . ' HH']);
+            $mother = Member::create(['family_id' => $fam->id, 'first_name' => $name, 'last_name' => 'Scoped', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Married']);
+            $fp = $this->actingAs($bhw, 'sanctum')->postJson('/api/deworming?type=family_planning', [
+                'member_id' => $mother->id, 'calendar_year' => 2026, 'status' => 'User',
+                'method_used' => 'Pills', 'is_pregnant' => false,
+            ])->assertCreated()->json('data');
+            $receive = function (array $items) use ($b, $bhw) {
+                $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
+                    'barangay_id' => $b->id, 'calendar_year' => 2026, 'items' => $items,
+                ])->assertCreated()->json('data');
+                $this->actingAs($bhw, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => 'submit'])->assertOk();
+                $this->driveToReceived((int) $s['id']);
+            };
+            $receive([
+                ['record_type' => 'household', 'record_id' => $hh->id],
+                ['record_type' => 'member', 'record_id' => $mother->id],
+            ]);
+            $receive([['record_type' => 'family_planning', 'record_id' => $fp['id']]]);
+            return $hh;
+        };
+        $make($b1, 'One');
+        $make($b2, 'Two');
+
+        $rhm = $this->makeUser('rhm');
+        $rhm->clusters()->attach($b1->cluster_id);
+        $rhmHead = $this->makeUser('rhm-head');
+        $rhmHead->clusters()->attach($b1->cluster_id);
+        $phn = $this->makeUser('phn');
+
+        $rows = fn(User $u) => collect($this->actingAs($u, 'sanctum')
+            ->getJson('/api/deworming?type=family_planning&calendar_year=2026&per_page=50')->assertOk()->json('data'));
+
+        $one = $rows($rhm);
+        $this->assertCount(1, $one);
+        $this->assertSame($b1->name, $one[0]['barangay']);
+        $this->assertCount(1, $rows($rhmHead));
+        // Unscoped desks still see every cluster.
+        $this->assertCount(2, $rows($phn));
+    }
+
     // The feed shows household size so a reviewer need not open each record.
     // This guards the eager-load: a missing relation quietly yields 0, not an
     // error, which is exactly how this regressed before.
@@ -1915,12 +2462,14 @@ public function test_sync_dedup_natural_keys(): void {
         $phn = $this->makeUser('phn');
         $b1 = Barangay::first();
         $bhw->barangays()->attach($b1->id, ['purok' => 'Purok 1']);
+        $head->barangays()->attach($b1->id, ['purok' => null]);
+        $rhm->clusters()->attach($b1->cluster_id);
 
-        $fam = Family::create(['family_name' => 'Counted', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
-        $hh = Household::create(['family_id' => $fam->id, 'household_no' => 'HH-CT', 'household_name' => 'Counted HH']);
-        $m1 = Member::create(['household_id' => $hh->id, 'first_name' => 'One', 'last_name' => 'C', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
-        $m2 = Member::create(['household_id' => $hh->id, 'first_name' => 'Two', 'last_name' => 'C', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single']);
-        $m3 = Member::create(['household_id' => $hh->id, 'first_name' => 'Three', 'last_name' => 'C', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Female', 'relationship' => 'Daughter', 'civil_status' => 'Single']);
+        $fam = Household::create(['household_no' => 'HH-' . 'Counted', 'household_name' => 'Counted', 'purok' => 'Purok 1', 'calendar_year' => 2026, 'water_sanitation' => 'Improved', 'barangay_id' => $b1->id, 'cluster_id' => $b1->cluster_id, 'created_by' => $bhw->id]);
+        $hh = Family::create(['household_id' => $fam->id, 'family_name' => 'Counted HH']);
+        $m1 = Member::create(['family_id' => $hh->id, 'first_name' => 'One', 'last_name' => 'C', 'birth_date' => now()->subYears(30)->toDateString(), 'sex' => 'Female', 'relationship' => 'Head', 'civil_status' => 'Single']);
+        $m2 = Member::create(['family_id' => $hh->id, 'first_name' => 'Two', 'last_name' => 'C', 'birth_date' => now()->subYears(10)->toDateString(), 'sex' => 'Male', 'relationship' => 'Son', 'civil_status' => 'Single']);
+        $m3 = Member::create(['family_id' => $hh->id, 'first_name' => 'Three', 'last_name' => 'C', 'birth_date' => now()->subYears(5)->toDateString(), 'sex' => 'Female', 'relationship' => 'Daughter', 'civil_status' => 'Single']);
         DewormingRecord::create(['member_id' => $m2->id, 'date_given' => now()->toDateString(), 'deworming_type' => 'Albendazole', 'quantity' => '1', 'calendar_year' => 2026, 'barangay_id' => $b1->id]);
         $doseId = (int) DewormingRecord::where('member_id', $m2->id)->value('id');
 
@@ -1932,18 +2481,17 @@ public function test_sync_dedup_natural_keys(): void {
                 $this->actingAs($actor, 'sanctum')->postJson("/api/submissions/{$s['id']}/transition", ['action' => $action])->assertOk();
             }
         };
-        // A service record may only be submitted once its household is official.
+        // Receiving the household makes the member's deworming record official.
         $receive([
-            ['record_type' => 'household', 'record_id' => $hh->id],
+            ['record_type' => 'household', 'record_id' => $fam->id],
             ['record_type' => 'member', 'record_id' => $m1->id],
         ]);
-        $receive([['record_type' => 'deworming', 'record_id' => $doseId]]);
 
         $rows = collect($this->actingAs($phn, 'sanctum')->getJson('/api/records')->assertOk()->json('data'));
         // The household row and the rows hanging off it all report 3, so a
         // reviewer sees household size without opening each record.
         $byType = fn(string $t) => $rows->firstWhere('record_type', $t);
-        $this->assertSame($hh->id, $byType('household')['record_id']);
+        $this->assertSame($fam->id, $byType('household')['record_id']);
         $this->assertSame(3, $byType('household')['member_count']);
         $this->assertSame($doseId, $byType('deworming')['record_id']);
         $this->assertSame(3, $byType('deworming')['member_count']);

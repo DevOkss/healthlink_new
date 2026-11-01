@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
-use App\Models\Household;
+use App\Models\Family;
 use App\Models\Member;
 use Illuminate\Http\Request;
 
@@ -9,8 +9,9 @@ class MemberController extends Controller {
     public function index(Request $request) {
         $user = $request->user()->load(['role', 'barangays', 'clusters']);
         $slug = $user->role->slug;
-        $q = Member::with('household.family')
-            ->when($request->household_id, fn($w) => $w->where('household_id', $request->household_id))
+        $q = Member::with('family.household')
+            ->when($request->family_id, fn($w) => $w->where('family_id', $request->family_id))
+            ->when($request->household_id, fn($w) => $w->whereHas('family', fn($x) => $x->where('household_id', $request->household_id)))
             // Grouped: AND binds tighter than OR, so an ungrouped orWhere here would leave
             // `first_name LIKE ?` outside the barangay/cluster scope applied below.
             ->when($request->search, fn($w) => $w->where(fn($x) => $x
@@ -23,17 +24,18 @@ class MemberController extends Controller {
             // A6 (ledger 6): an unassigned unit-scoped caller gets a clean
             // empty page - never the city-wide member list.
             if (empty($ids)) $q->whereRaw('1 = 0');
-            else $q->whereHas('household.family', fn($w) => $w->whereIn('barangay_id', $ids));
+            else $q->whereHas('family.household', fn($w) => $w->whereIn('barangay_id', $ids));
         } elseif (in_array($slug, ['rhm', 'rhm-head'], true)) {
             $ids = \App\Services\ScopeService::userClusterIds($user);
             if (empty($ids)) $q->whereRaw('1 = 0');
-            else $q->whereHas('household.family', fn($w) => $w->whereIn('cluster_id', $ids));
+            else $q->whereHas('family.household', fn($w) => $w->whereIn('cluster_id', $ids));
         }
         return response()->json($q->paginate($request->integer('per_page', 15)));
     }
+
     public function store(Request $request) {
         $data = $request->validate([
-            'household_id' => 'required|exists:households,id',
+            'family_id' => 'required|exists:families,id',
             'first_name' => 'required|string|max:100',
             'middle_name' => 'nullable|string|max:100',
             'last_name' => 'required|string|max:100',
@@ -42,26 +44,35 @@ class MemberController extends Controller {
             'relationship' => 'required|string|max:100',
             'civil_status' => 'required|string|max:50',
             'philhealth_id' => 'nullable|string|max:50',
+            'is_head' => 'sometimes|boolean',
         ]);
-        $household = Household::with('family')->findOrFail($data['household_id']);
-        if (!\App\Services\ScopeService::canAccessBarangay($request->user(), $household->family->barangay_id, $household->family->purok)) {
+        $family = Family::with('household')->findOrFail($data['family_id']);
+        if (!\App\Services\ScopeService::canAccessBarangay($request->user(), $family->household->barangay_id, $family->household->purok)) {
             return response()->json(['message' => 'Forbidden for this barangay/purok'], 403);
         }
-        // Natural-key dedup: same name + birth date in one household is one person.
-        $existing = Member::where('household_id', $household->id)
+        // Natural-key dedup: same name + birth date in one family is one person.
+        $existing = Member::where('family_id', $family->id)
             ->where('first_name', $data['first_name'])
             ->where('last_name', $data['last_name'])
             ->whereDate('birth_date', $data['birth_date'])
             ->first();
         if ($existing) {
-            return response()->json(['message' => 'Duplicate: this member already exists in this household.', 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
+            return response()->json(['message' => 'Duplicate: this family member already exists in this family.', 'code' => 'duplicate', 'existing_id' => $existing->id], 409);
         }
-        $m = Member::create($data);
+        $data['is_head'] = (bool) ($data['is_head'] ?? false);
+        $m = \Illuminate\Support\Facades\DB::transaction(function () use ($family, $data) {
+            if ($data['is_head']) {
+                // One head per family: clear every flag in the family first.
+                Member::where('family_id', $family->id)->update(['is_head' => false]);
+            }
+            return Member::create($data);
+        });
         return response()->json(['data' => $m], 201);
     }
+
     public function show(Request $request, Member $member) {
         \App\Services\ScopeService::assertCanAccessRecord($request, 'member', $member->id);
-        $member->load('household.family');
+        $member->load('family.household');
         $data = $member->toArray();
         $data['eligibility'] = [
             'deworming' => $member->isDewormingEligible(),
@@ -70,6 +81,7 @@ class MemberController extends Controller {
         ];
         return response()->json(['data' => $data]);
     }
+
     public function update(Request $request, Member $member) {
         \App\Services\ScopeService::assertCanAccessRecord($request, 'member', $member->id);
         $data = $request->validate([
@@ -85,6 +97,7 @@ class MemberController extends Controller {
         $member->save();
         return response()->json(['data' => $member]);
     }
+
     public function destroy(Request $request, Member $member) {
         \App\Services\ScopeService::assertCanAccessRecord($request, 'member', $member->id);
         if (\App\Services\OfficialScope::isReceived('member', $member->id)) {

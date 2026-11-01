@@ -19,6 +19,13 @@ class ScopeService {
         }
         return array_values(array_unique($ids));
     }
+    // Accepts ?barangay_ids=1,2,3 or ?barangay_ids[]=1&barangay_ids[]=2, and
+    // still honours the older single ?barangay_id=.
+    public static function intList($raw): array {
+        if (empty($raw)) return [];
+        $parts = is_array($raw) ? $raw : explode(',', (string) $raw);
+        return array_values(array_unique(array_filter(array_map('intval', $parts))));
+    }
     public static function canAccessBarangay(User $user, int $barangayId, ?string $purok = null): bool {
         $user->loadMissing('role');
         $slug = $user->role?->slug;
@@ -51,21 +58,21 @@ class ScopeService {
     //
     // store() validates against the payload's own barangay/purok, but
     // update/destroy address the record by ID, so the row itself has to be
-    // resolved back to its family before canAccessBarangay() can judge it.
+    // resolved back to its household before canAccessBarangay() can judge it.
     // Without this, any authenticated user could PUT or DELETE another
     // barangay's records simply by knowing the ID.
     public static function canAccessRecord(User $user, string $type, int $id): bool {
-        $family = match ($type) {
-            'family' => \App\Models\Family::find($id),
-            'household' => \App\Models\Household::find($id)?->family,
-            'member' => \App\Models\Member::find($id)?->household?->family,
-            'deworming' => \App\Models\DewormingRecord::find($id)?->member?->household?->family,
-            'vitamin_a' => \App\Models\VitaminARecord::find($id)?->member?->household?->family,
-            'family_planning' => \App\Models\FamilyPlanningRecord::find($id)?->member?->household?->family,
+        $household = match ($type) {
+            'household' => \App\Models\Household::find($id),
+            'family' => \App\Models\Family::find($id)?->household,
+            'member' => \App\Models\Member::find($id)?->family?->household,
+            'deworming' => \App\Models\DewormingRecord::find($id)?->member?->family?->household,
+            'vitamin_a' => \App\Models\VitaminARecord::find($id)?->member?->family?->household,
+            'family_planning' => \App\Models\FamilyPlanningRecord::find($id)?->member?->family?->household,
             default => null,
         };
-        if (!$family) return false;
-        return self::canAccessBarangay($user, $family->barangay_id, $family->purok);
+        if (!$household) return false;
+        return self::canAccessBarangay($user, $household->barangay_id, $household->purok);
     }
 
     public static function assertCanAccessRecord(Request $request, string $type, int $id): void {

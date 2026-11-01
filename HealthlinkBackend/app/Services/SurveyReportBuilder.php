@@ -19,47 +19,54 @@ class SurveyReportBuilder {
             'family_planning' => $this->familyPlanning($f, $received),
             'wra' => $this->wra($f, $received),
             'masterlist' => $this->masterlist($f, $received),
-            'deworming_vitamin_a' => $this->dewormingVitaminA($f, $received),
+            'deworming_vitamin_a' => $this->dewormingVitaminA($f, array_merge(
+                $received,
+                \App\Services\OfficialServiceRecords::receivedByType($year),
+            )),
+            'eligible_members' => $this->eligibleMembers($f),
             default => abort(404, 'Unknown report.'),
         };
     }
 
-    /** Filters applied to the Family query by every family-level report. */
-    private function familyQuery(array $f, array $received): \Illuminate\Database\Eloquent\Builder {
+    /** Filters applied to the Household query by every household-level report. */
+    private function householdQuery(array $f, array $received): \Illuminate\Database\Eloquent\Builder {
         $ids = $this->scope->allowedBarangayIds($f);
-        return Family::with(['barangay', 'cluster', 'sanitationTypes', 'waterSource', 'households.members'])
-            ->whereIn('id', $this->officialFamilyIds($received))
+        return Household::with(['barangay', 'cluster', 'sanitationTypes', 'waterSource', 'families.members'])
+            ->whereIn('id', $this->officialHouseholdIds($received))
             ->where('calendar_year', $f['calendar_year'])
             ->when(is_array($ids), fn($q) => $ids ? $q->whereIn('barangay_id', $ids) : $q->whereRaw('1=0'))
             ->when($f['purok'], fn($q) => $q->where('purok', $f['purok']))
             ->when($f['bhw_user_id'], fn($q) => $q->where('created_by', $f['bhw_user_id']))
-            ->orderBy('barangay_id')->orderBy('purok')->orderBy('family_name');
+            // Matches the Households page search: household number/name or
+            // family name. Grouped so the OR cannot escape the scope clauses.
+            ->when($f['search'], fn($q) => $q->where(fn($x) => $x
+                ->where('household_no', 'like', "%{$f['search']}%")
+                ->orWhere('household_name', 'like', "%{$f['search']}%")
+                ->orWhereHas('families', fn($y) => $y->where('family_name', 'like', "%{$f['search']}%"))))
+            ->orderBy('barangay_id')->orderBy('purok')->orderBy('household_no');
     }
 
-    // Families made official by a received submission.
-    // Submissions carry household and member items, not family items, so the
-    // family rows have to be derived from whatever the batch actually contains —
-    // filtering on received['family'] alone returned nothing at all in practice.
-    private function officialFamilyIds(array $received): array {
-        $ids = $received['family'] ?? [];
-        if (empty($ids)) {
-            if (!empty($received['household'])) {
-                $ids = Household::whereIn('id', $received['household'])->pluck('family_id')->all();
+    // Households made official by a received submission.
+    // Submissions carry household and member items, not family items, so a
+    // received family item is resolved up to its household.
+    private function officialHouseholdIds(array $received): array {
+        $ids = $received['household'] ?? [];
+        $memberIds = $received['member'] ?? [];
+        foreach ([
+            ['deworming', \App\Models\DewormingRecord::class],
+            ['vitamin_a', \App\Models\VitaminARecord::class],
+            ['family_planning', \App\Models\FamilyPlanningRecord::class],
+        ] as [$type, $class]) {
+            if (!empty($received[$type])) {
+                $memberIds = array_merge($memberIds, $class::whereIn('id', $received[$type])->pluck('member_id')->all());
             }
-            $memberIds = $received['member'] ?? [];
-            foreach ([
-                ['deworming', \App\Models\DewormingRecord::class],
-                ['vitamin_a', \App\Models\VitaminARecord::class],
-                ['family_planning', \App\Models\FamilyPlanningRecord::class],
-            ] as [$type, $class]) {
-                if (!empty($received[$type])) {
-                    $memberIds = array_merge($memberIds, $class::whereIn('id', $received[$type])->pluck('member_id')->all());
-                }
-            }
-            if ($memberIds) {
-                $hhIds = Member::whereIn('id', array_values(array_unique($memberIds)))->pluck('household_id')->all();
-                $ids = array_merge($ids, Household::whereIn('id', $hhIds)->pluck('family_id')->all());
-            }
+        }
+        $familyIds = $received['family'] ?? [];
+        if ($memberIds) {
+            $familyIds = array_merge($familyIds, Member::whereIn('id', array_values(array_unique($memberIds)))->pluck('family_id')->all());
+        }
+        if ($familyIds) {
+            $ids = array_merge($ids, Family::whereIn('id', array_values(array_unique($familyIds)))->pluck('household_id')->all());
         }
         return array_values(array_unique($ids));
     }
@@ -81,35 +88,35 @@ class SurveyReportBuilder {
             'iodized-salt' => 'Iodized Salt',
         ];
 
+        // Barangay and midwife are printed once in the report header, not
+        // repeated on every row.
         $columns = [
-            ['barangay', 'Barangay'],
-            ['midwife', 'Name of Midwife'],
             ['purok', 'Purok'],
             ['head', 'Name of Household Head'],
             ['male', 'Total Male'],
             ['female', 'Total Female'],
-            ['total_members', 'Total Members'],
-            ['households', 'Households'],
+            ['total_members', 'Total Family Members'],
+            ['families', 'Families'],
         ];
         foreach ($sanCols as $slug => $label) $columns[] = [$slug, $label];
         $columns[] = ['water_source', 'Water Source'];
 
-        $rows = $this->familyQuery($f, $received)->get()->map(function ($fam) use ($types, $sanCols) {
-            $members = $fam->households->flatMap(fn($h) => $h->members);
-            $held = $types->keys()->filter(fn($tid) => $fam->sanitationTypes->contains('id', $tid))->map(fn($tid) => $types[$tid]);
+        $rows = $this->householdQuery($f, $received)->get()->map(function ($hh) use ($types, $sanCols) {
+            $members = $hh->families->flatMap(fn($fam) => $fam->members);
+            $held = $types->keys()->filter(fn($tid) => $hh->sanitationTypes->contains('id', $tid))->map(fn($tid) => $types[$tid]);
             $row = [
-                'barangay' => $fam->barangay?->name,
-                'midwife' => $this->scope->rhmNameForFamily($fam),
-                'purok' => $fam->purok,
+                'barangay' => $hh->barangay?->name,
+                'midwife' => $this->scope->rhmNameForFamily($hh),
+                'purok' => $hh->purok,
                 'head' => $this->headName($members),
                 'male' => $members->where('sex', 'Male')->count(),
                 'female' => $members->where('sex', 'Female')->count(),
                 'total_members' => $members->count(),
-                'households' => $fam->households->count(),
+                'families' => $hh->families->count(),
             ];
-            // "With or without" — a family either has the feature or does not.
+            // "With or without" — a household either has the feature or does not.
             foreach (array_keys($sanCols) as $slug) $row[$slug] = $held->contains($slug) ? 'With' : 'Without';
-            $row['water_source'] = $fam->waterSource?->code ? $fam->waterSource->code . ' - ' . $fam->waterSource->label : '';
+            $row['water_source'] = $hh->waterSource?->code ? $hh->waterSource->code . ' - ' . $hh->waterSource->label : '';
             return $row;
         })->all();
 
@@ -121,16 +128,18 @@ class SurveyReportBuilder {
     // ------------------------------------------------------------------
     private function familyPlanning(array $f, array $received): array {
         $recIds = $received['family_planning'] ?? [];
-        $q = \App\Models\FamilyPlanningRecord::with(['member.household.family.barangay', 'partner'])
+        $q = \App\Models\FamilyPlanningRecord::with(['member.family.household.barangay', 'partner'])
             ->whereIn('id', $recIds)
-            ->where('calendar_year', $f['calendar_year']);
+            ->where('calendar_year', $f['calendar_year'])
+            ->when($f['status'], fn($q) => $q->where('status', $f['status']));
         $rows = $this->applyMemberScope($q, $f)->get()->map(function ($r) {
             $m = $r->member;
+            $household = $m?->family?->household;
             $husband = $this->husbandOf($m);
             return [
-                'bhw' => $m?->household?->family?->created_by ? $this->scope->bhwName($m->household->family->created_by) : null,
-                'rhm' => $m?->household?->family ? $this->scope->rhmNameForFamily($m->household->family) : null,
-                'purok' => $m?->household?->family?->purok,
+                'bhw' => $household?->created_by ? $this->scope->bhwName($household->created_by) : null,
+                'rhm' => $household ? $this->scope->rhmNameForFamily($household) : null,
+                'purok' => $household?->purok,
                 'name' => $m ? trim($m->first_name . ' ' . $m->last_name) : null,
                 'age' => $m?->ageYears(),
                 'birthdate' => $m?->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
@@ -159,18 +168,17 @@ class SurveyReportBuilder {
             ['husband_name', 'Name of Husband'],
             ['husband_age', 'Husband Age'],
             ['husband_birthdate', 'Husband Date of Birth'],
-            ['husband_education', 'Husband Education'],
             ['children', 'No. of Children'],
             ['monthly_income', 'Monthly Income'],
         ], 'rows' => $rows, 'meta' => $this->meta($f)];
     }
 
-    // A woman's husband is the male member of her household recorded as such,
+    // A woman's husband is the male member of her family recorded as such,
     // not the partner_member_id pointer. Matched case-insensitively because
     // relationship is free text typed by the BHW.
     private function husbandOf(?Member $member): ?Member {
-        if (!$member?->household_id) return null;
-        return Member::where('household_id', $member->household_id)
+        if (!$member?->family_id) return null;
+        return Member::where('family_id', $member->family_id)
             ->where('sex', 'Male')
             ->whereRaw('LOWER(relationship) IN (?, ?)', ['husband', 'spouse'])
             ->orderByDesc('is_head')->orderBy('id')->first();
@@ -180,50 +188,35 @@ class SurveyReportBuilder {
     // 3. WRA
     // ------------------------------------------------------------------
     private function wra(array $f, array $received): array {
-        $memberIds = $received['member'] ?? [];
-        if (!empty($received['household'])) {
-            $memberIds = array_merge($memberIds, Member::whereIn('household_id', $received['household'])->pluck('id')->all());
-        }
-        $memberIds = array_values(array_unique($memberIds));
-        if (empty($memberIds)) return ['columns' => $this->wraColumns(), 'rows' => [], 'meta' => $this->meta($f)];
+        $fpIds = $received['family_planning'] ?? [];
+        if (empty($fpIds)) return ['columns' => $this->wraColumns(), 'rows' => [], 'meta' => $this->meta($f)];
 
-        // The canonical WRA window (contracts/wra.yaml → x-wra-window-rule):
-        // age 10–49, so birth_date <= now-10y (in on her 10th birthday) and
-        // birth_date > now-50y (out on her 50th birthday).
+        // The canonical WRA window (age 10–49), applied to the member behind
+        // each officially received FP record.
         $upper = now()->subYears(10)->toDateString();
         $lower = now()->subYears(50)->toDateString();
-        $q = Member::with(['household.family.barangay'])
-            ->whereIn('id', $memberIds)
-            ->where('sex', 'Female')
-            ->whereNotNull('birth_date')
-            ->whereDate('birth_date', '<=', $upper)
-            ->whereDate('birth_date', '>', $lower);
-
-        // Family-planning status comes from the received FP record for the year.
-        $fpByMember = [];
-        if (!empty($received['family_planning'])) {
-            foreach (\App\Models\FamilyPlanningRecord::whereIn('id', $received['family_planning'])->get() as $rec) {
-                $fpByMember[$rec->member_id] = $rec;
-            }
-        }
+        $q = \App\Models\FamilyPlanningRecord::with('member.family.household.barangay')
+            ->whereIn('id', $fpIds)
+            ->where('calendar_year', $f['calendar_year'])
+            ->when($f['status'], fn($q) => $q->where('status', $f['status']))
+            ->whereHas('member', fn($m) => $m->where('sex', 'Female')
+                ->whereNotNull('birth_date')
+                ->whereDate('birth_date', '<=', $upper)
+                ->whereDate('birth_date', '>', $lower));
 
         $n = 0;
-        // The WRA query root already is Member, so `search` matches at the root
-        // (no whereHas on a relation this model does not have).
-        $rows = $this->applyMemberScope($q, $f, 'household.family', null)->get()->map(function ($m) use ($fpByMember, &$n) {
-            $fp = $fpByMember[$m->id] ?? null;
-            $status = 'Non-user';
-            if ($fp?->status === 'User') {
-                $status = 'User' . ($fp->method_used ? " - {$fp->method_used}" : '');
-            }
+        $rows = $this->applyMemberScope($q, $f)->get()->map(function ($fp) use (&$n) {
+            $m = $fp->member;
             return [
                 'no' => ++$n,
-                'name' => trim($m->first_name . ' ' . $m->last_name),
-                'birthdate' => $m->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
-                'age' => $m->ageYears(),
-                'civil_status' => $m->civil_status,
-                'fp_status' => $status,
-                'pregnant' => $fp?->is_pregnant ? 'Yes' : 'No',
+                'name' => $m ? trim($m->first_name . ' ' . $m->last_name) : null,
+                'birthdate' => $m?->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
+                'age' => $m?->ageYears(),
+                'civil_status' => $m?->civil_status,
+                'fp_status' => $fp->status . ($fp->method_used ? " - {$fp->method_used}" : ''),
+                'pregnant' => $fp->is_pregnant ? 'Yes' : 'No',
+                'method' => $fp->method_used,
+                'year' => $fp->calendar_year,
             ];
         })->all();
 
@@ -234,6 +227,60 @@ class SurveyReportBuilder {
         return [
             ['no', 'No.'], ['name', 'Name'], ['birthdate', 'Birthdate'], ['age', 'Age'],
             ['civil_status', 'Civil Status'], ['fp_status', 'Family Planning'], ['pregnant', 'Pregnant'],
+            ['method', 'Method'], ['year', 'Year'],
+        ];
+    }
+
+    // Eligible member roster behind the Deworming and Vitamin A pages. The same
+    // receipt-date eligibility and scope as EligibleMembersController, exported
+    // as-is.
+    private function eligibleMembers(array $f): array {
+        $types = !empty($f['service']) ? [$f['service']] : ['deworming', 'vitamin_a'];
+        $dates = \App\Services\EligibleMembers::receivedHouseholds($f['calendar_year'], $f['period'] ?? null);
+        if (empty($dates)) {
+            return ['columns' => $this->eligibleColumns(), 'rows' => [], 'meta' => $this->meta($f)];
+        }
+        $reference = \App\Services\EligibleMembers::referenceDate($f['calendar_year'], $f['period'] ?? null);
+
+        // Scope the receipt map to the caller's barangays/purok/BHW before
+        // querying members, so an out-of-scope household never contributes.
+        $allowed = $this->scope->allowedBarangayIds($f);
+        $scopedIds = Household::whereIn('id', array_keys($dates))
+            ->when(is_array($allowed), fn($q) => $allowed ? $q->whereIn('barangay_id', $allowed) : $q->whereRaw('1 = 0'))
+            ->when($f['purok'], fn($q) => $q->where('purok', $f['purok']))
+            ->when($f['bhw_user_id'], fn($q) => $q->where('created_by', $f['bhw_user_id']))
+            ->pluck('id')->all();
+        $dates = array_intersect_key($dates, array_flip($scopedIds));
+
+        $rows = [];
+        $n = 0;
+        foreach ($types as $type) {
+            $members = \App\Services\EligibleMembers::members($type, $dates, $f['search'] ?? null, $reference)
+                ->sortBy(fn($m) => (string) $m->birth_date);
+            foreach ($members as $m) {
+                $h = $m->family?->household;
+                $rows[] = [
+                    'no' => ++$n,
+                    'service' => $type === 'deworming' ? 'Deworming' : 'Vitamin A',
+                    'name' => trim($m->first_name . ' ' . $m->last_name),
+                    'birthdate' => $m->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
+                    'age' => $type === 'deworming' ? $m->ageYears($reference) . ' years' : $m->ageMonths($reference) . ' months',
+                    'sex' => $m->sex,
+                    'barangay' => $h?->barangay?->name,
+                    'purok' => $h?->purok,
+                    'household' => $h?->household_name,
+                    'family' => $m->family?->family_name,
+                ];
+            }
+        }
+        return ['columns' => $this->eligibleColumns(), 'rows' => $rows, 'meta' => $this->meta($f)];
+    }
+
+    private function eligibleColumns(): array {
+        return [
+            ['no', 'No.'], ['service', 'Service'], ['name', 'Name'], ['birthdate', 'Birthdate'],
+            ['age', 'Age'], ['sex', 'Sex'], ['barangay', 'Barangay'], ['purok', 'Purok'],
+            ['household', 'Household'], ['family', 'Family'],
         ];
     }
 
@@ -241,44 +288,48 @@ class SurveyReportBuilder {
     // 4. Household masterlisting
     // ------------------------------------------------------------------
     private function masterlist(array $f, array $received): array {
-        // Built once, not per family — this used to re-query every FP record
-        // inside the family loop.
+        // Built once, not per household — this used to re-query every FP record
+        // inside the loop.
         $fpByMember = [];
         if (!empty($received['family_planning'])) {
             foreach (\App\Models\FamilyPlanningRecord::whereIn('id', $received['family_planning'])->get() as $rec) {
                 $fpByMember[$rec->member_id] = $rec;
             }
         }
-        $rows = $this->familyQuery($f, $received)->get()->flatMap(function ($fam) use ($fpByMember) {
-            return $fam->households->flatMap(function ($hh) use ($fam, $fpByMember) {
-                return $hh->members->map(function ($m) use ($fam, $hh, $fpByMember) {
-                    $fp = $fpByMember[$m->id] ?? null;
-                    return [
-                        'barangay' => $fam->barangay?->name,
-                        'purok' => $fam->purok,
-                        'bhw' => $fam->created_by ? \App\Models\User::find($fam->created_by)?->name : null,
-                        'midwife' => $this->scope->rhmNameForFamily($fam),
-                        'year' => $fam->calendar_year,
-                        'philhealth' => $m->philhealth_id,
-                        'household' => $hh->household_name ?: $hh->household_no,
-                        'head_name' => $this->headName($hh->members),
-                        'birthdate' => $m->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
-                        'age' => $m->ageYears(),
-                        'sex' => $m->sex,
-                        'relationship' => $m->relationship,
-                        'status' => $m->civil_status,
-                        'fp' => $fp?->status ?? 'Non-user',
-                        'is_4ps' => $hh->is_4ps ? 'Yes' : 'No',
-                    ];
-                });
+        // One row per family, not one per member. The demographics come from
+        // the family's oldest member; the FP columns summarize the family:
+        // User if any member has a User survey, and that survey's method.
+        $rows = $this->householdQuery($f, $received)->get()->flatMap(function ($hh) use ($fpByMember) {
+            return $hh->families->map(function ($fam) use ($hh, $fpByMember) {
+                $members = $fam->members;
+                $oldest = $members->filter(fn($m) => $m->birth_date)
+                    ->sortBy(fn($m) => (string) $m->birth_date)->first() ?: $members->first();
+                $fpRecords = $members->map(fn($m) => $fpByMember[$m->id] ?? null)->filter();
+                $fp = $fpRecords->firstWhere('status', 'User') ?: $fpRecords->first();
+                return [
+                    'barangay' => $hh->barangay?->name,
+                    'purok' => $hh->purok,
+                    'bhw' => $hh->created_by ? \App\Models\User::find($hh->created_by)?->name : null,
+                    'midwife' => $this->scope->rhmNameForFamily($hh),
+                    'year' => $hh->calendar_year,
+                    'philhealth' => $oldest?->philhealth_id,
+                    'household' => $fam->family_name,
+                    'birthdate' => $oldest?->birth_date ? substr((string) $oldest->birth_date, 0, 10) : null,
+                    'age' => $oldest?->ageYears(),
+                    'sex' => $oldest?->sex,
+                    'relationship' => $oldest?->relationship,
+                    'status' => $fp?->status ?? 'Non-user',
+                    'fp' => $fp?->method_used,
+                    'is_4ps' => $fam->is_4ps ? 'Yes' : 'No',
+                ];
             });
         })->values()->all();
 
+        // Barangay, purok, BHW, midwife and year are printed once in the
+        // report header, not repeated on every family row.
         return ['columns' => [
-            ['barangay', 'Barangay'], ['purok', 'Purok'], ['bhw', 'Name of BHW'],
-            ['midwife', 'Name of Midwife'], ['year', 'Calendar Year'],
-            ['philhealth', 'Philhealth #'], ['household', 'Name of Household'],
-            ['birthdate', 'Birthdate (Head)'], ['age', 'Age'], ['sex', 'Sex'],
+            ['philhealth', 'Philhealth #'], ['household', 'Name of Family'],
+            ['birthdate', 'Birthdate'], ['age', 'Age'], ['sex', 'Sex'],
             ['relationship', 'Relationship'], ['status', 'Status'],
             ['fp', 'Family Planning'], ['is_4ps', '4Ps'],
         ], 'rows' => $rows, 'meta' => $this->meta($f)];
@@ -296,12 +347,13 @@ class SurveyReportBuilder {
 
         foreach ($services as $type => $label) {
             $model = $type === 'deworming' ? \App\Models\DewormingRecord::class : \App\Models\VitaminARecord::class;
-            $q = $model::with(['member.household.family.barangay'])
+            $q = $model::with(['member.family.household.barangay'])
                 ->whereIn('id', $received[$type] ?? [])
                 ->where('calendar_year', $f['calendar_year'])
                 ->when($f['round'], fn($x) => $x->where('round', $f['round']));
             foreach ($this->applyMemberScope($q, $f)->get() as $r) {
                 $m = $r->member;
+                $household = $m?->family?->household;
                 $rows[] = [
                     'service' => $label,
                     // Deworming and Vitamin A are semiannual, so a child given
@@ -309,14 +361,14 @@ class SurveyReportBuilder {
                     // and the date the two rows are indistinguishable.
                     'round' => ($r->round ?? 1) == 2 ? '2nd Round' : '1st Round',
                     'date_given' => $r->date_given ? substr((string) $r->date_given, 0, 10) : null,
-                    'barangay' => $m?->household?->family?->barangay?->name,
-                    'purok' => $m?->household?->family?->purok,
-                    'bhw' => $m?->household?->family?->created_by ? $this->scope->bhwName($m->household->family->created_by) : null,
-                    'midwife' => $m?->household?->family ? $this->scope->rhmNameForFamily($m->household->family) : null,
-                    'year' => $m?->household?->family?->calendar_year,
+                    'barangay' => $household?->barangay?->name,
+                    'purok' => $household?->purok,
+                    'bhw' => $household?->created_by ? $this->scope->bhwName($household->created_by) : null,
+                    'midwife' => $household ? $this->scope->rhmNameForFamily($household) : null,
+                    'year' => $household?->calendar_year,
                     'name' => $m ? trim($m->first_name . ' ' . $m->last_name) : null,
                     'birthdate' => $m?->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
-                    'age' => $m->ageYears(),
+                    'age' => $m?->ageYears(),
                     'sex' => $m?->sex,
                 ];
             }
@@ -341,12 +393,12 @@ class SurveyReportBuilder {
     // service-record reports pass the default 'member', while the WRA report's
     // query root already is Member and passes null so the name match applies
     // directly instead of through a relation that does not exist there.
-    private function applyMemberScope($q, array $f, string $familyPath = 'member.household.family', ?string $memberPath = 'member') {
+    private function applyMemberScope($q, array $f, string $householdPath = 'member.family.household', ?string $memberPath = 'member') {
         $ids = $this->scope->allowedBarangayIds($f);
         return $q
-            ->when(is_array($ids), fn($x) => $ids ? $x->whereHas($familyPath, fn($y) => $y->whereIn('barangay_id', $ids)) : $x->whereRaw('1=0'))
-            ->when($f['purok'], fn($x) => $x->whereHas($familyPath, fn($y) => $y->where('purok', $f['purok'])))
-            ->when($f['bhw_user_id'], fn($x) => $x->whereHas($familyPath, fn($y) => $y->where('created_by', $f['bhw_user_id'])))
+            ->when(is_array($ids), fn($x) => $ids ? $x->whereHas($householdPath, fn($y) => $y->whereIn('barangay_id', $ids)) : $x->whereRaw('1=0'))
+            ->when($f['purok'], fn($x) => $x->whereHas($householdPath, fn($y) => $y->where('purok', $f['purok'])))
+            ->when($f['bhw_user_id'], fn($x) => $x->whereHas($householdPath, fn($y) => $y->where('created_by', $f['bhw_user_id'])))
             ->when($f['search'], function ($x) use ($f, $memberPath) {
                 $name = fn($y) => $y
                     ->where('first_name', 'like', "%{$f['search']}%")

@@ -37,11 +37,11 @@ class DashboardController extends Controller {
         if ($slug === 'bhw') {
             $barangayIds = ScopeService::userBarangayIds($user);
             $puroks = ScopeService::userPuroks($user);
-            $famQ = Family::where('calendar_year', $year)
+            $hhQ = Household::where('calendar_year', $year)
                 // A6 (ledger 11): an unassigned unit-scoped caller's aggregates
                 // scope to the empty set - zero counts, never city-wide.
                 ->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds), fn($w) => $w->whereRaw('1 = 0'));
-            $famIds = (clone $famQ)->pluck('id');
+            $hhIds = (clone $hhQ)->pluck('id');
             $mySubs = Submission::where('submitted_by', $user->id)->where('calendar_year', $year);
             $byStatus = (clone $mySubs)->selectRaw('status, COUNT(*) c')->groupBy('status')->pluck('c', 'status');
             return response()->json(['data' => $base + [
@@ -49,8 +49,9 @@ class DashboardController extends Controller {
                     'barangays' => $user->barangays()->with('cluster')->get(),
                     'puroks' => $puroks,
                 ],
-                'households' => Household::whereIn('family_id', $famIds)->count(),
-                'members' => Member::whereIn('household_id', Household::whereIn('family_id', $famIds)->pluck('id'))->count(),
+                'households' => Household::whereIn('id', $hhIds)->count(),
+                'families' => Family::whereIn('household_id', $hhIds)->count(),
+                'members' => Member::whereHas('family', fn($w) => $w->whereIn('household_id', $hhIds))->count(),
                 'records' => [
                     'draft' => $byStatus['draft'] ?? 0, 'submitted' => $byStatus['submitted'] ?? 0,
                     'returned' => $byStatus['returned'] ?? 0, 'approved' => $byStatus['approved'] ?? 0,
@@ -67,7 +68,7 @@ class DashboardController extends Controller {
                 ->when(!empty($barangayIds), fn($w) => $w->whereIn('barangay_id', $barangayIds), fn($w) => $w->whereRaw('1 = 0'));
             $byStatus = (clone $subQ)->selectRaw('status, COUNT(*) c')->groupBy('status')->pluck('c', 'status');
             $barangayStats = Barangay::whereIn('id', $barangayIds)->withCount([
-                'families as families_count' => fn($w) => $w->where('calendar_year', $year),
+                'households as households_count' => fn($w) => $w->where('calendar_year', $year),
             ])->get();
             return response()->json(['data' => $base + [
                 'bhwMembers' => $bhws,

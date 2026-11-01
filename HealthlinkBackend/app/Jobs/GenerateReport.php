@@ -62,14 +62,14 @@ class GenerateReport implements ShouldQueue {
         }
 
         // Legacy single-table household export.
-        ['year' => $year, 'rows' => $families] = ReportBuilder::families($req);
+        ['year' => $year, 'rows' => $households] = ReportBuilder::households($req);
         if ($this->format === 'pdf') {
             $filename = "u{$this->userId}-healthlink-{$year}{$suffix}-{$stamp}.pdf";
-            \Barryvdh\DomPDF\Facade\Pdf::loadView('reports.summary', ['families' => $families, 'year' => $year])
+            \Barryvdh\DomPDF\Facade\Pdf::loadView('reports.summary', ['households' => $households, 'year' => $year])
                 ->save(Storage::disk('local')->path("reports/{$filename}"));
         } else {
             $filename = "u{$this->userId}-healthlink-{$year}{$suffix}-{$stamp}.xlsx";
-            $rows = ReportBuilder::rowMapper($families);
+            $rows = ReportBuilder::rowMapper($households);
             $export = new class($rows) implements \Maatwebsite\Excel\Concerns\FromCollection {
                 public function __construct(public $rows) {}
                 public function collection() { return $this->rows; }
@@ -80,7 +80,7 @@ class GenerateReport implements ShouldQueue {
         Notification::create([
             'user_id' => $this->userId, 'type' => 'report',
             'title' => "Report ready: {$filename}",
-            'body' => "Your {$this->format} report for year {$year} ({$families->count()} official families) is ready to download.",
+            'body' => "Your {$this->format} report for year {$year} ({$households->count()} official households) is ready to download.",
         ]);
     }
 }

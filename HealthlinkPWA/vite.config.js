@@ -10,10 +10,12 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'icon.png', 'splash.png'],
+      includeAssets: ['favicon.svg', 'icon.png', 'icon-192.png', 'icon-512.png', 'splash.png'],
       manifest: {
         name: 'Healthlink - Community Health Information System',
         short_name: 'Healthlink',
+        id: '/',
+        lang: 'en',
         description: 'Unified Community Health Information System for BHWs, RHMs, and PHNs in Tangub City. Offline-first household and health-service data collection.',
         theme_color: '#0f766e',
         background_color: '#ffffff',
@@ -22,8 +24,9 @@ export default defineConfig({
         scope: '/',
         start_url: '/',
         icons: [
-          { src: 'icon.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
-          { src: 'icon.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+          { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
       },
       workbox: {

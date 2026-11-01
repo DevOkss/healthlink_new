@@ -42,22 +42,25 @@ class ReportController extends Controller {
     }
 
     public function excel(Request $request, string $report) {
-        $built = $this->build($request, $report);
-        $sheet = new ReportSheet(ReportScope::REPORTS[$report] ?? 'Report', $built['columns'], $built['rows'], $built['meta']);
-        $year = $built['meta']['calendar_year'];
+        $reports = $this->buildMany($request, $report);
+        $name = ReportScope::REPORTS[$report] ?? 'Report';
+        $sheets = array_map(fn($built) => new ReportSheet(
+            count($reports) > 1 ? "{$name} {$built['meta']['barangay']}" : $name,
+            $built['columns'], $built['rows'], $built['meta'],
+        ), $reports);
+        $export = count($sheets) === 1 ? $sheets[0] : new \App\Services\ReportWorkbook($sheets);
+        $year = $reports[0]['meta']['calendar_year'];
         return \Maatwebsite\Excel\Facades\Excel::download(
-            $sheet, "healthlink-{$report}-{$year}.xlsx"
+            $export, "healthlink-{$report}-{$year}.xlsx"
         );
     }
 
     public function pdf(Request $request, string $report) {
-        $built = $this->build($request, $report);
-        $year = $built['meta']['calendar_year'];
+        $reports = $this->buildMany($request, $report);
+        $year = $reports[0]['meta']['calendar_year'];
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('reports.survey', [
             'reportName' => ReportScope::REPORTS[$report] ?? 'Report',
-            'columns' => $built['columns'],
-            'rows' => $built['rows'],
-            'meta' => $built['meta'],
+            'reports' => $reports,
         ])->setPaper(self::PAPER, 'landscape');
         return $pdf->download("healthlink-{$report}-{$year}.pdf");
     }
@@ -77,6 +80,32 @@ class ReportController extends Controller {
 
     /** Shared build + validation for every survey-report endpoint. */
     private function build(Request $request, string $report): array {
+        [$scope, $f] = $this->prepare($request, $report);
+        return (new SurveyReportBuilder($scope))->build($report, $f);
+    }
+
+    // Selecting several barangays produces one report per barangay rather than
+    // one merged table. A single selection (or none) keeps the old shape.
+    private function buildMany(Request $request, string $report): array {
+        [$scope, $f] = $this->prepare($request, $report);
+        $requested = $f['barangay_ids'];
+        if (count($requested) <= 1) {
+            return [(new SurveyReportBuilder($scope))->build($report, $f)];
+        }
+        $allowed = $scope->allowedBarangayIds($f);
+        $ids = is_array($allowed) ? array_values(array_intersect($requested, $allowed)) : $requested;
+        if (count($ids) <= 1) {
+            if (count($ids) === 1) $f['barangay_ids'] = $ids;
+            return [(new SurveyReportBuilder($scope))->build($report, $f)];
+        }
+        return array_map(function ($id) use ($scope, $report, $f) {
+            $one = $f;
+            $one['barangay_ids'] = [$id];
+            return (new SurveyReportBuilder($scope))->build($report, $one);
+        }, $ids);
+    }
+
+    private function prepare(Request $request, string $report): array {
         if (!isset(ReportScope::REPORTS[$report])) {
             abort(404, 'Unknown report.');
         }
@@ -89,10 +118,12 @@ class ReportController extends Controller {
             'bhw_user_id' => 'nullable|exists:users,id',
             'service' => 'nullable|in:deworming,vitamin_a',
             'round' => 'nullable|integer|min:1|max:2',
+            'period' => 'nullable|integer|in:1,2',
+            'status' => 'nullable|in:User,Non-user',
             'search' => 'nullable|string|max:255',
         ]);
         $scope = ReportScope::make($request);
-        return (new SurveyReportBuilder($scope))->build($report, $scope->filters($request));
+        return [$scope, $scope->filters($request)];
     }
 
     // ------------------------------------------------------------------
@@ -102,8 +133,8 @@ class ReportController extends Controller {
     // reports above; kept because the old Reports screen still links to it.
     // ------------------------------------------------------------------
     public function legacyExcel(Request $request) {
-        ['year' => $year, 'rows' => $families] = ReportBuilder::families($request);
-        $rows = ReportBuilder::rowMapper($families);
+        ['year' => $year, 'rows' => $households] = ReportBuilder::households($request);
+        $rows = ReportBuilder::rowMapper($households);
         $export = new class($rows) implements FromCollection {
             public function __construct(public $rows) {}
             public function collection() { return $this->rows; }
@@ -111,8 +142,8 @@ class ReportController extends Controller {
         return Excel::download($export, "healthlink-official-{$year}.xlsx");
     }
     public function legacyPdf(Request $request) {
-        ['year' => $year, 'rows' => $families] = ReportBuilder::families($request, 500);
-        $pdf = Pdf::loadView('reports.summary', ['families' => $families, 'year' => $year, 'official' => true]);
+        ['year' => $year, 'rows' => $households] = ReportBuilder::households($request, 500);
+        $pdf = Pdf::loadView('reports.summary', ['households' => $households, 'year' => $year, 'official' => true]);
         return $pdf->download("healthlink-official-{$year}.pdf");
     }
 

@@ -44,7 +44,7 @@ function BarangayRow({ barangay, onEdit, onDelete }) {
 // barangay instead of a generic error.
 function dependentsSummary({ families = 0, submissions = 0, assignments = 0 } = {}) {
   const parts = []
-  if (families) parts.push(`${families} ${families === 1 ? 'family' : 'families'}`)
+  if (families) parts.push(`${families} ${families === 1 ? 'household' : 'households'}`)
   if (submissions) parts.push(`${submissions} ${submissions === 1 ? 'submission' : 'submissions'}`)
   if (assignments) parts.push(`${assignments} staff ${assignments === 1 ? 'assignment' : 'assignments'}`)
   return parts.join(', ')

@@ -25,7 +25,10 @@ return [
 
     'allowed_headers' => ['*'],
 
-    'exposed_headers' => [],
+    // The report download names its file from Content-Disposition. Without
+    // this the browser hides the header cross-origin and the client falls back
+    // to a generic name.
+    'exposed_headers' => ['Content-Disposition'],
 
     'max_age' => 0,
 

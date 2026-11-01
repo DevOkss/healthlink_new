@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, NavLink, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, Home, Users, Syringe, Pill, HeartHandshake,
-  ClipboardList, BarChart3, FileText, Menu, X, LogOut, Network, Download, Venus, Database, UserCheck,
+  ClipboardList, Menu, X, LogOut, Network, Download, Venus,
 } from 'lucide-react'
 import { useAuth } from '../services/auth'
 import { roleSlug } from '../lib/role'
@@ -23,11 +23,9 @@ const ALL_ITEMS = {
   clusters: { to: '/clusters', label: 'Clusters & Barangays', icon: Network },
   submissions: { to: '/submissions', label: 'Submissions', icon: ClipboardList },
   wra: { to: '/wra', label: 'WRA', icon: Venus },
-  eligibility: { to: '/eligibility', label: 'Eligibility', icon: UserCheck },
-  records: { to: '/records', label: 'All Records', icon: Database },
-  analytics: { to: '/analytics', label: 'Analytics', icon: BarChart3 },
-  reports: { to: '/reports', label: 'Reports', icon: FileText },
 }
+
+const FIELD_RECORDS = ['households', 'family-planning', 'wra', 'deworming', 'vitamin-a']
 
 const SECTIONS_BY_ROLE = {
   admin: [
@@ -37,31 +35,30 @@ const SECTIONS_BY_ROLE = {
   'bhw-head': [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Manage', keys: ['users'] },
-    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
-    { heading: 'Insights', keys: ['analytics', 'reports'] },
+    { heading: 'Workflow', keys: ['submissions'] },
+    { heading: 'Field Records', keys: FIELD_RECORDS },
   ],
   bhw: [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Collect', keys: ['offline'] },
-    { heading: 'Field Records', keys: ['households', 'wra', 'eligibility', 'deworming', 'vitamin-a', 'family-planning'] },
+    { heading: 'Field Records', keys: FIELD_RECORDS },
     { heading: 'My Submissions', keys: ['submissions'] },
-    { heading: 'Insights', keys: ['analytics'] },
   ],
   rhm: [
     { heading: 'Overview', keys: ['dashboard'] },
-    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
-    { heading: 'Insights', keys: ['analytics', 'reports'] },
+    { heading: 'Workflow', keys: ['submissions'] },
+    { heading: 'Field Records', keys: FIELD_RECORDS },
   ],
   'rhm-head': [
     { heading: 'Overview', keys: ['dashboard'] },
     { heading: 'Manage', keys: ['users'] },
-    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
-    { heading: 'Insights', keys: ['analytics', 'reports'] },
+    { heading: 'Workflow', keys: ['submissions'] },
+    { heading: 'Field Records', keys: FIELD_RECORDS },
   ],
   phn: [
     { heading: 'Overview', keys: ['dashboard'] },
-    { heading: 'Workflow', keys: ['submissions', 'records', 'eligibility'] },
-    { heading: 'Insights', keys: ['analytics', 'reports'] },
+    { heading: 'Workflow', keys: ['submissions'] },
+    { heading: 'Field Records', keys: FIELD_RECORDS },
   ],
 }
 
@@ -228,7 +225,7 @@ export function AuthLayout({ children }) {
             Community health records, from purok to province.
           </h1>
           <p className="mt-3 max-w-md text-sm leading-relaxed text-teal-50">
-            Unified household and health-service system for BHWs, RHMs, and PHNs
+            Unified household, family, and health-service system for BHWs, RHMs, and PHNs
             in Tangub City — offline-first, validated at every step.
           </p>
           <ul className="mt-6 space-y-2.5 text-sm">

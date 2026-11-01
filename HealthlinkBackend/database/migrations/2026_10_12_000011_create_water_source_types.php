@@ -24,14 +24,14 @@ return new class extends Migration {
             ['code' => '3', 'label' => 'Level III - waterworks / treated piped', 'created_at' => now(), 'updated_at' => now()],
         ]);
 
-        Schema::table('families', function (Blueprint $table) {
+        Schema::table('households', function (Blueprint $table) {
             $table->foreignId('water_source_id')->nullable()->after('water_sanitation')
                 ->constrained('water_source_types')->nullOnDelete();
         });
     }
 
     public function down(): void {
-        Schema::table('families', function (Blueprint $table) {
+        Schema::table('households', function (Blueprint $table) {
             $table->dropConstrainedForeignId('water_source_id');
         });
         Schema::dropIfExists('water_source_types');

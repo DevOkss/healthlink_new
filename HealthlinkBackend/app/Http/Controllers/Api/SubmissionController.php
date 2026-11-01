@@ -15,7 +15,8 @@ class SubmissionController extends Controller {
             // ?status= may be a comma-separated list, e.g. "returned,rejected",
             // so a client can look up every submission it could still act on.
             ->when($request->status, fn($w) => $w->whereIn('status', array_filter(array_map('trim', explode(',', (string) $request->status)))))
-            ->when($request->barangay_id, fn($w) => $w->where('barangay_id', $request->barangay_id))
+            ->when($request->barangay_ids || $request->barangay_id, fn($w) => $w->whereIn('barangay_id',
+                \App\Services\ScopeService::intList($request->barangay_ids ?? $request->barangay_id)))
             ->when($request->calendar_year, fn($w) => $w->where('calendar_year', $request->calendar_year))
             // ?stage= filters where the batch sits in the routing chain, which
             // is what a reviewer cares about. Comma list, as with ?status=.
@@ -32,13 +33,16 @@ class SubmissionController extends Controller {
         // same records. Hidden for everyone but admin, who keeps visibility
         // for auditing.
         if ($slug !== 'admin') $q->whereNull('superseded_at');
+        // Completed (PHN-received) batches leave the workflow queue for every
+        // role; their records live on the field-record pages instead.
+        $q->where('current_stage', '!=', 'Completed');
 
         // §9 routing is strictly BHW -> BHW Head -> RHM -> PHN. A submission is
         // only listed at the desks it has actually reached, so an RHM or PHN
         // never sees a batch the BHW Head has not reviewed yet.
         // $stages = null means "no stage restriction" (BHW owner, BHW Head, admin).
         $stages = match ($slug) {
-            'rhm', 'rhm-head' => ['RHM', 'PHN', 'Completed'],
+            'rhm', 'rhm-head' => ['RHM', 'PHN'],
             // The PHN's queue is work awaiting receipt. Once received, the
             // records become official and live in /records instead, so the
             // submission itself leaves this list.
@@ -56,8 +60,9 @@ class SubmissionController extends Controller {
         if ($slug === 'bhw-head') {
             // Forwarding hands a batch on; it does not remove it from the BHW
             // Head's page. They keep sight of everything they manage until the
-            // PHN makes it official.
-            $q->where('status', '!=', 'received');
+            // PHN makes it official. A returned batch belongs to the BHW again,
+            // so it leaves the Head's queue until it is resubmitted.
+            $q->whereNotIn('status', ['received', 'returned']);
         }
         // §13: BHWs see own submissions; heads see own barangays; RHMs see own cluster.
         // PHNs and admins see all barangays.
@@ -90,9 +95,46 @@ class SubmissionController extends Controller {
             ->unique()->filter()->values();
         $households = $hhIds->isEmpty()
             ? collect()
-            : \App\Models\Household::with('family.barangay')->whereIn('id', $hhIds->all())->get()->keyBy('id');
+            : \App\Models\Household::with(['barangay', 'families'])->whereIn('id', $hhIds->all())->get()->keyBy('id');
+        $fpIds = $submissions
+            ->flatMap(fn($s) => $s->items->where('record_type', 'family_planning')->pluck('record_id'))
+            ->unique()->filter()->values();
+        $fpRecords = $fpIds->isEmpty()
+            ? collect()
+            : \App\Models\FamilyPlanningRecord::with('member')->whereIn('id', $fpIds->all())->get()->keyBy('id');
+        // FP rows for the queue's Family Planning tab: the reviewer sees the
+        // member, status, pregnancy, method and year without opening the batch.
+        $fpSummary = function ($s) use ($fpRecords) {
+            return $s->items->where('record_type', 'family_planning')->map(function ($it) use ($fpRecords) {
+                $r = $fpRecords->get($it->record_id);
+                if (!$r) return null;
+                $m = $r->member;
+                return [
+                    'id' => $r->id,
+                    'member' => $m ? trim(($m->first_name ?? '') . ' ' . ($m->last_name ?? '')) : null,
+                    'status' => $r->status,
+                    'is_pregnant' => (bool) $r->is_pregnant,
+                    'method_used' => $r->method_used,
+                    'calendar_year' => $r->calendar_year,
+                ];
+            })->filter()->values();
+        };
+        $snapshots = \App\Services\SubmissionSnapshotService::latestRowsBySubmission($submissions->pluck('id')->all());
 
         foreach ($submissions as $s) {
+            $snapshotRows = $s->status === 'received' ? null : ($snapshots[$s->id] ?? null);
+            if ($snapshotRows !== null) {
+                $snapshotHouseholds = collect($snapshotRows)->where('record_type', 'household');
+                $s->setAttribute('summary', [
+                    'members' => collect($snapshotRows)->where('record_type', 'member')->count(),
+                    'household_count' => $snapshotHouseholds->count(),
+                    'household_numbers' => $snapshotHouseholds->pluck('household_no')->filter()->unique()->values(),
+                    'household_names' => $snapshotHouseholds->pluck('household_name')->filter()->unique()->values(),
+                    'barangay_names' => $snapshotHouseholds->pluck('barangay')->filter()->unique()->values(),
+                    'family_planning' => $fpSummary($s),
+                ]);
+                continue;
+            }
             $rows = $households->whereIn('id', $s->items->where('record_type', 'household')->pluck('record_id')->all());
             $s->setAttribute('summary', [
                 // Household batches carry every member, so the member items are
@@ -101,8 +143,9 @@ class SubmissionController extends Controller {
                 'members' => $s->items->where('record_type', 'member')->count(),
                 'household_count' => $rows->count(),
                 'household_numbers' => $rows->pluck('household_no')->filter()->unique()->values(),
-                'family_names' => $rows->pluck('family.family_name')->filter()->unique()->values(),
-                'barangay_names' => $rows->pluck('family.barangay.name')->filter()->unique()->values(),
+                'household_names' => $rows->pluck('household_name')->filter()->unique()->values(),
+                'barangay_names' => $rows->pluck('barangay.name')->filter()->unique()->values(),
+                'family_planning' => $fpSummary($s),
             ]);
         }
     }
@@ -112,7 +155,10 @@ class SubmissionController extends Controller {
             'calendar_year' => 'required|integer',
             'submission_type' => 'nullable|string',
             'items' => 'required|array|min:1',
-            'items.*.record_type' => 'required|in:family,household,member,deworming,vitamin_a,family_planning',
+            // Field submissions carry household data (with its members) and
+            // family planning. Deworming and Vitamin A are derived from the
+            // received household, never submitted as their own batches.
+            'items.*.record_type' => 'required|in:household,member,family_planning',
             'items.*.record_id' => 'required|integer',
         ]);
         // Origination is BHW-only (plan T2, ruling A1): the collector's own
@@ -130,7 +176,7 @@ class SubmissionController extends Controller {
         // only reference records the caller can actually access: the declared
         // address must pass ScopeService::canAccessBarangay() (barangay-level,
         // no purok - the address names the desk, not the data) and EVERY
-        // record_id of all six item types must pass
+        // record_id of every submitted item must pass
         // ScopeService::canAccessRecord() (each id resolved to its family and
         // judged WITH purok, exactly like the write paths).
         //
@@ -150,15 +196,17 @@ class SubmissionController extends Controller {
             return response()->json(['message' => $refusal], 403);
         }
         $barangay = \App\Models\Barangay::find($data['barangay_id']);
-        // Service records may only be submitted once their household's
-        // collected data is synced and officially received by the PHN.
-        $svcModels = ['deworming' => \App\Models\DewormingRecord::class, 'vitamin_a' => \App\Models\VitaminARecord::class, 'family_planning' => \App\Models\FamilyPlanningRecord::class];
+        // Family planning may only be submitted once its household's collected
+        // data is synced and officially received by the PHN. D/V never travels
+        // through the submission chain.
+        $svcModels = ['family_planning' => \App\Models\FamilyPlanningRecord::class];
         $svcItems = array_values(array_filter($data['items'], fn($it) => isset($svcModels[$it['record_type']])));
         if (!empty($svcItems)) {
             $officialHh = \App\Services\OfficialScope::householdIds((int) $data['calendar_year']);
             foreach ($svcItems as $it) {
-                $rec = $svcModels[$it['record_type']]::with('member.household')->find($it['record_id']);
-                if (!$rec || !$rec->member || !$rec->member->household || !in_array($rec->member->household->id, $officialHh, true)) {
+                $rec = $svcModels[$it['record_type']]::with('member.family.household')->find($it['record_id']);
+                $hh = $rec?->member?->family?->household;
+                if (!$hh || !in_array($hh->id, $officialHh, true)) {
                     return response()->json(['message' => "Record {$it['record_type']} #{$it['record_id']} cannot be submitted: its household data is not officially received yet."], 422);
                 }
             }
@@ -183,7 +231,7 @@ class SubmissionController extends Controller {
         if (!\App\Services\ScopeService::canAccessBarangay($user, (int) $data['barangay_id'])) {
             return 'Forbidden for this barangay/purok';
         }
-        // Every referenced record of all six item types, resolved to its family
+        // Every referenced record, resolved to its family
         // and judged with purok. canAccessRecord() answers false for a missing
         // record too, so a nonexistent id is refused exactly like a foreign one
         // - no existence oracle, and no dangling submission item.
@@ -239,8 +287,11 @@ class SubmissionController extends Controller {
         // hydrate exactly as before — family planning is still BHW-collected
         // working data and must not be hidden from its creator.
         $official = \App\Services\OfficialServiceRecords::receivedByType((int) $submission->calendar_year);
+        $snapshotRows = $submission->status === 'received'
+            ? null
+            : \App\Services\SubmissionSnapshotService::latestRows($submission);
         $records = array_values(array_filter(
-            \App\Services\RecordPresenter::hydrateItems($submission->items),
+            $snapshotRows ?? \App\Services\RecordPresenter::hydrateItems($submission->items),
             fn($row) => !\App\Services\OfficialServiceRecords::isClosedType($row['record_type'])
                 || in_array((int) $row['record_id'], $official[$row['record_type']], true)
         ));
@@ -262,6 +313,23 @@ class SubmissionController extends Controller {
             'actions' => $submission->actions,
         ]]);
     }
+    public function destroy(Request $request, Submission $submission) {
+        $user = $request->user()->load('role');
+        if ($user->role?->slug !== 'bhw' || $submission->submitted_by !== $user->id) {
+            return response()->json(['message' => 'Only the BHW who owns this submission can delete it.'], 403);
+        }
+
+        $cancellable = in_array($submission->status, ['draft', 'returned', 'rejected'], true)
+            || ($submission->status === 'submitted' && $submission->current_stage === 'BHW Head');
+        if (!$cancellable) {
+            return response()->json(['message' => 'This submission can no longer be deleted.'], 422);
+        }
+
+        \App\Models\Notification::where('submission_id', $submission->id)->delete();
+        $submission->delete();
+        return response()->json(['message' => 'Submission deleted.']);
+    }
+
     public function transition(Request $request, Submission $submission) {
         $data = $request->validate(['action' => 'required|in:submit,return,approve,forward,receive,reject', 'remarks' => 'nullable|string']);
         $user = $request->user()->load('role');
@@ -279,7 +347,10 @@ class SubmissionController extends Controller {
         $allowed = match ($data['action']) {
             // 'returned' and 'rejected' are both re-enterable: the BHW corrects
             // the records and resubmits (§3) rather than the batch dead-ending.
-            'submit' => in_array($from, ['draft', 'returned', 'rejected'], true) && in_array($role, ['bhw', 'bhw-head', 'admin'], true),
+            // Only the collector originates or resubmits: the BHW owns the
+            // batch from the collection flow through to submission. Reviewing
+            // desks cannot push a batch into the chain on its behalf.
+            'submit' => in_array($from, ['draft', 'returned', 'rejected'], true) && $role === 'bhw',
             // BHW Head may forward straight from 'submitted' — that IS their review.
             // There is deliberately no 'approve' step: it only parked a batch at
             // the same 'BHW Head' stage that 'forward' leaves from, so it added a
@@ -320,6 +391,10 @@ class SubmissionController extends Controller {
         // nothing at all.
         if (($refusal = $this->nextDeskRefusal($submission, $data['action'], $stage)) !== null) {
             return response()->json(['message' => $refusal], 422);
+        }
+        if ($data['action'] === 'submit'
+            || ($data['action'] === 'return' && !\App\Services\SubmissionSnapshotService::has($submission))) {
+            \App\Services\SubmissionSnapshotService::capture($submission);
         }
         $submission->update(['status' => $to, 'current_stage' => $stage,
             'submitted_at' => $data['action'] === 'submit' ? now() : $submission->submitted_at,
