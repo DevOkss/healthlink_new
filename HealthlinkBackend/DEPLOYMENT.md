@@ -6,6 +6,10 @@
 **Server app root:** `/var/www/healthlink` (Laravel 12, PHP 8.3-fpm)
 **Database:** `healthlink_new` (MySQL 8, user `healthlink_user`)
 
+> **Last deployment:** 2026-11-01. Backend updated from `HEAD` and
+> `healthlink_new` rebuilt with `migrate:fresh --seed`. See
+> [2026-11-01 rebuild](#2026-11-01-rebuild-completed).
+
 > This backend is a rewrite of the legacy HealthLink app. It does **not** use the
 > legacy `healthlink` database. The old code and database were preserved on
 > 2026-10-26 (see Backups) and are not migrated automatically.
@@ -98,8 +102,12 @@ tar -xzf /tmp/healthlink-backend.tar.gz -C /var/www/healthlink-new --strip-compo
 # The repo accidentally tracks a local SQLite file; never deploy it
 rm -f /var/www/healthlink-new/healthlink
 
-# Reuse the production env (first deploy only: create it from the template)
+# Reuse the production env (first deploy only: create it from the template).
+# PHP-FPM must be able to read it: the live file is root:www-data 640, while a
+# plain cp creates root:root 640 and makes artisan fall back to SQLite.
 cp "$APP/.env" /var/www/healthlink-new/.env
+chown root:www-data /var/www/healthlink-new/.env
+chmod 640 /var/www/healthlink-new/.env
 
 cd /var/www/healthlink-new
 composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
@@ -117,6 +125,8 @@ PREV=/var/www/healthlink.prev-$(date +%Y%m%d%H%M%S)
 mv /var/www/healthlink "$PREV"
 mv /var/www/healthlink-new /var/www/healthlink
 ln -sfn ../storage/app/public /var/www/healthlink/public/storage
+chown root:www-data /var/www/healthlink/.env
+chmod 640 /var/www/healthlink/.env
 
 cd /var/www/healthlink
 sudo -u www-data php artisan optimize:clear
@@ -136,6 +146,14 @@ Notes:
   with `--no-dev`; the manual relative symlink above is equivalent and survives
   directory renames.
 - Build `config:cache` **after** the swap, never before.
+- `.env` must be readable by `www-data`. If it is not, `config:show` reports
+  `database.default = sqlite` and `optimize:clear` fails on `cache:clear` with
+  `database/database.sqlite does not exist`. A stale `config.php` can hide this
+  until the cache is cleared.
+- Migration history is consolidated: the old `000007_family_head_per_family`
+  and `000008_family_head_is_head_flag` migrations are folded into the current
+  schema and no longer exist in the repo. Always rebuild from the current code,
+  which ends at `2026_10_31_000014_create_submission_snapshots_table`.
 
 ## Rebuild the schema from scratch (destructive)
 
@@ -146,23 +164,64 @@ All households, members, submissions, notifications, and tokens are lost.
 Always back up first, and keep the app online with maintenance mode:
 
 ```bash
+TS=$(date +%Y%m%d%H%M%S)
 export MYSQL_PWD='<from /var/www/healthlink/.env>'
 mysqldump -h127.0.0.1 -uhealthlink_user --single-transaction --quick \
   --no-tablespaces --set-gtid-purged=OFF healthlink_new \
-  | gzip > /var/backups/healthlink/healthlink_new-$(date +%Y%m%d-%H%M%S).sql.gz
+  | gzip > /var/backups/healthlink/healthlink_new-pre-rebuild-$TS.sql.gz
+tar -czf /var/backups/healthlink/healthlink-code-$TS.tar.gz -C /var/www healthlink
+cp /var/www/healthlink/.env /var/backups/healthlink/healthlink-env-$TS
+chmod 600 /var/backups/healthlink/healthlink-env-$TS
 
+systemctl stop healthlink-queue
 cd /var/www/healthlink
 sudo -u www-data php artisan down --retry=15
 sudo -u www-data php artisan migrate:fresh --seed --force
 sudo -u www-data php artisan up
-systemctl restart healthlink-queue
+systemctl start healthlink-queue
 ```
 
-Then reset the seeded `admin` password (the seeder creates it with the
-development default) and verify `POST /api/login` returns 200.
+The seeder creates `admin` with the development password. Either preserve the
+existing hash before the drop and restore it after seeding, or reset it
+immediately and verify `POST /api/login` returns 200.
 
 A pre-rebuild dump from 2026-10-26 is at
 `/var/backups/healthlink/20261026/healthlink_new-pre-rebuild-20261026.sql.gz`.
+
+## 2026-11-01 rebuild (completed)
+
+The backend was redeployed from `HEAD` (clean working tree) and
+`healthlink_new` was rebuilt from scratch.
+
+1. Packaged `HealthlinkBackend` with `git archive`, uploaded to `/tmp`, and
+   staged in `/var/www/healthlink-new`.
+2. Ran `composer install --no-dev`, `npm install`, and `npm run build` in the
+   staging directory.
+3. Pre-validated every migration and the seeders against a scratch MySQL
+   database (`healthlink_deploy_check`), then dropped the scratch database.
+4. Stopped `healthlink-queue`, put the live app in maintenance mode, and backed
+   up the database, current release, and `.env`.
+5. Ran `php artisan migrate:fresh --seed --force` against `healthlink_new`.
+6. Restored the previous admin password hash and email after seeding.
+7. Swapped the release, rebuilt config/route/view caches, brought the app up,
+   started the queue, and reloaded PHP-FPM.
+
+Result: 1 admin user, 10 clusters, 55 barangays, 6 roles, and 29 tables
+including `submission_snapshots`. Existing health data was intentionally
+cleared. Sibling sites (LabSync, Hulagway, LuxMap) were verified at 200.
+
+Backups:
+
+- `/var/backups/healthlink/healthlink_new-pre-rebuild-20261101031926.sql.gz`
+- `/var/backups/healthlink/healthlink-code-20261101031926.tar.gz`
+- `/var/backups/healthlink/healthlink-env-20261101031926`
+
+Previous release: `/var/www/healthlink.prev-20261101031926`.
+
+During this rebuild a copied `.env` ended up `root:root 640`. The stale config
+cache initially masked it; after `config:clear`, artisan fell back to SQLite and
+`cache:clear` failed. Fixing it to `root:www-data 640` resolved the issue. The
+redeploy steps above now set the ownership explicitly.
 
 ## Rollback
 
