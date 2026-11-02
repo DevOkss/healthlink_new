@@ -171,7 +171,7 @@ class ReportsTest extends TestCase {
         $this->assertNull($this->col($res, 'husband_education'));
     }
 
-    public function test_wra_survey_lists_women_15_to_49_with_fp_status(): void {
+    public function test_wra_survey_lists_women_10_to_49_with_fp_status(): void {
         $res = $this->report('wra', ['calendar_year' => 2026])->assertOk();
         $rows = collect($res->json('data'))->keyBy('name');
         $this->assertTrue($rows->has('Ana Report'));
@@ -186,6 +186,34 @@ class ReportsTest extends TestCase {
         $this->assertSame('No', $ana['pregnant']);
     }
 
+    // The household receipt is the gate. A WRA-aged member appears even when
+    // she has no Family Planning record, and her FP columns stay blank.
+    public function test_wra_report_does_not_require_a_received_family_planning_record(): void {
+        Member::create([
+            'family_id' => $this->family->id, 'first_name' => 'Dana', 'last_name' => 'Report',
+            'birth_date' => now()->subYears(22)->toDateString(), 'sex' => 'Female',
+            'relationship' => 'Daughter', 'civil_status' => 'Single', 'philhealth_id' => 'PH-Dana',
+        ]);
+
+        $res = $this->report('wra', ['calendar_year' => 2026])->assertOk();
+        $rows = collect($res->json('data'))->keyBy('name');
+        $this->assertTrue($rows->has('Dana Report'));
+        $dana = $rows->get('Dana Report');
+        $this->assertSame('', $dana['fp_status']);
+        $this->assertNull($dana['method']);
+        $this->assertNull($dana['year']);
+
+        // Ana still carries her received FP survey.
+        $ana = $rows->get('Ana Report');
+        $this->assertSame('User - Pills', $ana['fp_status']);
+
+        // The same roster is used for both export formats.
+        $this->actingAs($this->phn, 'sanctum')
+            ->get('/api/reports/surveys/wra/excel?calendar_year=2026')->assertOk();
+        $this->actingAs($this->phn, 'sanctum')
+            ->get('/api/reports/surveys/wra/pdf?calendar_year=2026')->assertOk();
+    }
+
     // The page's User / Non-user filter carries through to its export.
     public function test_family_planning_and_wra_reports_filter_by_user_status(): void {
         $this->assertCount(1, $this->report('family_planning', ['calendar_year' => 2026, 'status' => 'User'])->assertOk()->json('data'));
@@ -196,28 +224,46 @@ class ReportsTest extends TestCase {
         $this->report('family_planning', ['calendar_year' => 2026, 'status' => 'Whatever'])->assertStatus(422);
     }
 
-    public function test_masterlist_reports_one_row_per_family(): void {
+    public function test_masterlist_lists_every_member_of_the_family(): void {
         $res = $this->report('masterlist', ['calendar_year' => 2026])->assertOk();
-        $rows = collect($res->json('data'));
-        // One family row, not one row per member.
-        $this->assertCount(1, $rows);
-        $row = $rows->first();
-        // Demographics belong to the oldest member (Ben, 33), not the head.
-        $this->assertSame('PH-Ben', $row['philhealth']);
-        $this->assertSame(33, $row['age']);
-        $this->assertSame('Male', $row['sex']);
-        $this->assertSame('Husband', $row['relationship']);
-        // The family's FP summary comes from the member who is a User.
-        $this->assertSame('User', $row['status']);
-        $this->assertSame('Pills', $row['fp']);
-        $this->assertSame('Report HH', $row['household']);
-        $this->assertSame('Yes', $row['is_4ps']);
-        $this->assertSame(2026, $row['year']);
+        $rows = collect($res->json('data'))->keyBy('name');
+        // One row per member: the head, the husband and the child.
+        $this->assertCount(3, $rows);
 
-        // Scope fields are printed once in the header, not repeated per column.
-        $res = $this->report('masterlist', ['calendar_year' => 2026])->assertOk();
-        foreach (['barangay', 'purok', 'bhw', 'midwife', 'year'] as $k) {
+        $ana = $rows->get('Ana Report');
+        $this->assertSame('Purok 1', $ana['purok']);
+        $this->assertSame('HH-RP', $ana['household_no']);
+        $this->assertSame('Report HH', $ana['family']);
+        $this->assertSame(now()->subYears(30)->toDateString(), $ana['birthdate']);
+        $this->assertSame(30, $ana['age']);
+        $this->assertSame('Female', $ana['sex']);
+        $this->assertSame('Head', $ana['relationship']);
+        $this->assertSame('PH-Ana', $ana['philhealth']);
+        $this->assertSame('Married', $ana['civil_status']);
+        $this->assertSame('Pills', $ana['fp']);
+        $this->assertSame('Yes', $ana['is_4ps']);
+
+        // Members without a received family-planning survey still get a row,
+        // with the family planning method left blank.
+        $ben = $rows->get('Ben Report');
+        $this->assertSame('PH-Ben', $ben['philhealth']);
+        $this->assertSame(33, $ben['age']);
+        $this->assertSame('Husband', $ben['relationship']);
+        $this->assertSame('', $ben['fp']);
+
+        $cara = $rows->get('Cara Report');
+        $this->assertSame(6, $cara['age']);
+        $this->assertSame('Daughter', $cara['relationship']);
+        $this->assertSame('', $cara['fp']);
+
+        // Barangay, BHW, midwife and year stay in the header. Purok and
+        // household number are now per-row columns.
+        foreach (['barangay', 'bhw', 'midwife', 'year'] as $k) {
             $this->assertNull($this->col($res, $k), "column {$k} should be in the header");
+        }
+        foreach (['purok', 'household_no', 'family', 'name', 'birthdate', 'age', 'sex',
+            'relationship', 'philhealth', 'civil_status', 'fp', 'is_4ps'] as $k) {
+            $this->assertNotNull($this->col($res, $k), "missing column {$k}");
         }
         $meta = $res->json('meta');
         $this->assertSame('All (city-wide)', $meta['barangay']);

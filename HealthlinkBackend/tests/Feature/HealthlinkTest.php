@@ -1094,7 +1094,7 @@ public function test_sync_dedup_natural_keys(): void {
         $mk = fn($sex, $years, $fn) => Member::create(['family_id' => $hh->id, 'first_name' => $fn, 'last_name' => 'W', 'birth_date' => now()->subYears($years)->toDateString(), 'sex' => $sex, 'relationship' => 'Member', 'civil_status' => 'Single'])->id;
         $wraId = $mk('Female', 25, 'Wra');
         $teenId = $mk('Female', 17, 'Teen');
-        $mk('Female', 10, 'Kid');   // WRA band, but FP starts at 15
+        $kidId = $mk('Female', 10, 'Kid'); // WRA band, but FP starts at 15
         $mk('Female', 55, 'Senior'); // outside WRA
         $mk('Male', 30, 'Man');     // wrong sex
 
@@ -1106,11 +1106,11 @@ public function test_sync_dedup_natural_keys(): void {
         $fpWra = $fp($wraId);
         $fpTeen = $fp($teenId, ['status' => 'Non-user', 'method_used' => null, 'is_pregnant' => true]);
 
-        // Nothing official yet: the FP records are still working data.
+        // Nothing official yet: the household has not been received.
         $this->assertEquals([], $this->withHeaders($h)->getJson('/api/wra')->assertOk()->json('data'));
 
-        // Receive the household first (FP submission requires it), then the FP
-        // batch. WRA appears only after the PHN receives the FP survey.
+        // Receiving the household is enough for the WRA roster. The FP
+        // surveys are still working data and are not required.
         $this->staffHead($b1->id);
         $receive = function (array $items) use ($bhw, $b1) {
             $s = $this->actingAs($bhw, 'sanctum')->postJson('/api/submissions', [
@@ -1120,18 +1120,28 @@ public function test_sync_dedup_natural_keys(): void {
             $this->driveToReceived((int) $s['id']);
         };
         $receive([['record_type' => 'household', 'record_id' => $fam->id]]);
-        $this->assertEquals([], $this->withHeaders($h)->getJson('/api/wra')->assertOk()->json('data'));
+
+        // All three WRA-aged women appear immediately after the household is
+        // received. The 10-year-old has no FP survey but is still WRA.
+        $beforeFp = $this->withHeaders($h)->getJson('/api/wra?calendar_year=2026')->assertOk()->json();
+        $this->assertEqualsCanonicalizing([$wraId, $teenId, $kidId], collect($beforeFp['data'])->pluck('id')->all());
+        $this->assertEquals(3, $beforeFp['summary']['total']);
+        $this->assertEquals(1, $beforeFp['summary']['age_10_14']);
+        $this->assertEquals(1, $beforeFp['summary']['age_15_19']);
+        $this->assertEquals(1, $beforeFp['summary']['age_20_49']);
+        // A working FP survey still supplies the row details.
+        $this->assertSame('User', collect($beforeFp['data'])->firstWhere('id', $wraId)['family_planning']['status']);
+        $this->assertNull(collect($beforeFp['data'])->firstWhere('id', $kidId)['family_planning']);
+
+        // Receiving the FP batch does not change the roster.
         $receive([
             ['record_type' => 'family_planning', 'record_id' => $fpWra['id']],
             ['record_type' => 'family_planning', 'record_id' => $fpTeen['id']],
         ]);
 
         $official = $this->withHeaders($h)->getJson('/api/wra?calendar_year=2026')->assertOk()->json();
-        $this->assertEqualsCanonicalizing([$wraId, $teenId], collect($official['data'])->pluck('id')->all());
-        $this->assertEquals(2, $official['summary']['total']);
-        $this->assertEquals(0, $official['summary']['age_10_14']);
-        $this->assertEquals(1, $official['summary']['age_15_19']);
-        $this->assertEquals(1, $official['summary']['age_20_49']);
+        $this->assertEqualsCanonicalizing([$wraId, $teenId, $kidId], collect($official['data'])->pluck('id')->all());
+        $this->assertEquals(3, $official['summary']['total']);
 
         $row = collect($official['data'])->firstWhere('id', $wraId);
         $this->assertSame('User', $row['family_planning']['status']);
@@ -1140,6 +1150,8 @@ public function test_sync_dedup_natural_keys(): void {
         $teen = collect($official['data'])->firstWhere('id', $teenId);
         $this->assertSame('Non-user', $teen['family_planning']['status']);
         $this->assertTrue($teen['family_planning']['is_pregnant']);
+        $kid = collect($official['data'])->firstWhere('id', $kidId);
+        $this->assertNull($kid['family_planning']);
     }
 
     public function test_analytics_counts_official_coverage_and_eligibility(): void {

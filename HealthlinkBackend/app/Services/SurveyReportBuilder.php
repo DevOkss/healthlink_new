@@ -17,7 +17,7 @@ class SurveyReportBuilder {
         return match ($report) {
             'household' => $this->householdSurvey($f, $received),
             'family_planning' => $this->familyPlanning($f, $received),
-            'wra' => $this->wra($f, $received),
+            'wra' => $this->wra($f),
             'masterlist' => $this->masterlist($f, $received),
             'deworming_vitamin_a' => $this->dewormingVitaminA($f, array_merge(
                 $received,
@@ -187,38 +187,52 @@ class SurveyReportBuilder {
     // ------------------------------------------------------------------
     // 3. WRA
     // ------------------------------------------------------------------
-    private function wra(array $f, array $received): array {
-        $fpIds = $received['family_planning'] ?? [];
-        if (empty($fpIds)) return ['columns' => $this->wraColumns(), 'rows' => [], 'meta' => $this->meta($f)];
+    private function wra(array $f): array {
+        // The roster is the WRA cohort itself, not the Family Planning queue:
+        // a received household is enough, even when no FP survey exists yet.
+        // Any FP record (received or still working) supplies the optional
+        // status/method detail on the row.
+        $year = $f['calendar_year'];
+        $householdIds = \App\Services\OfficialScope::householdIds($year);
+        if (empty($householdIds)) {
+            return ['columns' => $this->wraColumns(), 'rows' => [], 'meta' => $this->meta($f)];
+        }
 
-        // The canonical WRA window (age 10–49), applied to the member behind
-        // each officially received FP record.
+        // The canonical WRA window (age 10–49).
         $upper = now()->subYears(10)->toDateString();
         $lower = now()->subYears(50)->toDateString();
-        $q = \App\Models\FamilyPlanningRecord::with('member.family.household.barangay')
-            ->whereIn('id', $fpIds)
-            ->where('calendar_year', $f['calendar_year'])
-            ->when($f['status'], fn($q) => $q->where('status', $f['status']))
-            ->whereHas('member', fn($m) => $m->where('sex', 'Female')
-                ->whereNotNull('birth_date')
-                ->whereDate('birth_date', '<=', $upper)
-                ->whereDate('birth_date', '>', $lower));
+        $q = Member::with([
+                'family.household.barangay',
+                'familyPlanningRecords' => fn($w) => $w->where('calendar_year', $year)
+                    ->orderByDesc('id'),
+            ])
+            ->whereHas('family.household', fn($w) => $w->whereIn('id', $householdIds)
+                ->where('calendar_year', $year))
+            ->where('sex', 'Female')
+            ->whereNotNull('birth_date')
+            ->whereDate('birth_date', '<=', $upper)
+            ->whereDate('birth_date', '>', $lower)
+            ->when($f['status'], fn($w) => $w->whereHas('familyPlanningRecords',
+                fn($x) => $x->where('calendar_year', $year)->where('status', $f['status'])));
 
         $n = 0;
-        $rows = $this->applyMemberScope($q, $f)->get()->map(function ($fp) use (&$n) {
-            $m = $fp->member;
-            return [
-                'no' => ++$n,
-                'name' => $m ? trim($m->first_name . ' ' . $m->last_name) : null,
-                'birthdate' => $m?->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
-                'age' => $m?->ageYears(),
-                'civil_status' => $m?->civil_status,
-                'fp_status' => $fp->status . ($fp->method_used ? " - {$fp->method_used}" : ''),
-                'pregnant' => $fp->is_pregnant ? 'Yes' : 'No',
-                'method' => $fp->method_used,
-                'year' => $fp->calendar_year,
-            ];
-        })->all();
+        $rows = $this->applyMemberScope($q, $f, 'family.household', null)
+            ->orderBy('last_name')->orderBy('first_name')->orderBy('id')
+            ->get()
+            ->map(function ($m) use (&$n) {
+                $fp = $m->familyPlanningRecords->first();
+                return [
+                    'no' => ++$n,
+                    'name' => trim(preg_replace('/\s+/', ' ', "{$m->first_name} {$m->middle_name} {$m->last_name}")),
+                    'birthdate' => $m->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
+                    'age' => $m->ageYears(),
+                    'civil_status' => $m->civil_status,
+                    'fp_status' => $fp ? $fp->status . ($fp->method_used ? " - {$fp->method_used}" : '') : '',
+                    'pregnant' => $fp ? ($fp->is_pregnant ? 'Yes' : 'No') : '',
+                    'method' => $fp?->method_used,
+                    'year' => $fp?->calendar_year,
+                ];
+            })->all();
 
         return ['columns' => $this->wraColumns(), 'rows' => $rows, 'meta' => $this->meta($f)];
     }
@@ -296,42 +310,38 @@ class SurveyReportBuilder {
                 $fpByMember[$rec->member_id] = $rec;
             }
         }
-        // One row per family, not one per member. The demographics come from
-        // the family's oldest member; the FP columns summarize the family:
-        // User if any member has a User survey, and that survey's method.
+        // One row per member, because the masterlist is a household roster used
+        // for field follow-up. The family name identifies the family group;
+        // PhilHealth, civil status and family planning are member-level answers.
         $rows = $this->householdQuery($f, $received)->get()->flatMap(function ($hh) use ($fpByMember) {
-            return $hh->families->map(function ($fam) use ($hh, $fpByMember) {
-                $members = $fam->members;
-                $oldest = $members->filter(fn($m) => $m->birth_date)
-                    ->sortBy(fn($m) => (string) $m->birth_date)->first() ?: $members->first();
-                $fpRecords = $members->map(fn($m) => $fpByMember[$m->id] ?? null)->filter();
-                $fp = $fpRecords->firstWhere('status', 'User') ?: $fpRecords->first();
-                return [
-                    'barangay' => $hh->barangay?->name,
-                    'purok' => $hh->purok,
-                    'bhw' => $hh->created_by ? \App\Models\User::find($hh->created_by)?->name : null,
-                    'midwife' => $this->scope->rhmNameForFamily($hh),
-                    'year' => $hh->calendar_year,
-                    'philhealth' => $oldest?->philhealth_id,
-                    'household' => $fam->family_name,
-                    'birthdate' => $oldest?->birth_date ? substr((string) $oldest->birth_date, 0, 10) : null,
-                    'age' => $oldest?->ageYears(),
-                    'sex' => $oldest?->sex,
-                    'relationship' => $oldest?->relationship,
-                    'status' => $fp?->status ?? 'Non-user',
-                    'fp' => $fp?->method_used,
-                    'is_4ps' => $fam->is_4ps ? 'Yes' : 'No',
-                ];
+            return $hh->families->flatMap(function ($fam) use ($hh, $fpByMember) {
+                return $fam->members->map(function ($m) use ($hh, $fam, $fpByMember) {
+                    $name = trim(preg_replace('/\s+/', ' ', "{$m->first_name} {$m->middle_name} {$m->last_name}"));
+                    return [
+                        'purok' => $hh->purok,
+                        'household_no' => $hh->household_no,
+                        'family' => $fam->family_name,
+                        'name' => $name,
+                        'birthdate' => $m->birth_date ? substr((string) $m->birth_date, 0, 10) : null,
+                        'age' => $m->birth_date ? $m->ageYears() : null,
+                        'sex' => $m->sex,
+                        'relationship' => $m->relationship,
+                        'philhealth' => $m->philhealth_id,
+                        'civil_status' => $m->civil_status,
+                        'fp' => $fpByMember[$m->id]->method_used ?? '',
+                        'is_4ps' => $fam->is_4ps ? 'Yes' : 'No',
+                    ];
+                });
             });
         })->values()->all();
 
-        // Barangay, purok, BHW, midwife and year are printed once in the
-        // report header, not repeated on every family row.
+        // Barangay, BHW, midwife and year stay in the report header. Purok and
+        // household number are now columns because each row is one member.
         return ['columns' => [
-            ['philhealth', 'Philhealth #'], ['household', 'Name of Family'],
-            ['birthdate', 'Birthdate'], ['age', 'Age'], ['sex', 'Sex'],
-            ['relationship', 'Relationship'], ['status', 'Status'],
-            ['fp', 'Family Planning'], ['is_4ps', '4Ps'],
+            ['purok', 'Purok'], ['household_no', 'HH no.'], ['family', 'Family Group'],
+            ['name', 'Member Name'], ['birthdate', 'Birthdate'], ['age', 'Age'], ['sex', 'Sex'],
+            ['relationship', 'Relationship to Head'], ['philhealth', 'Philhealth No.'],
+            ['civil_status', 'Civil Status'], ['fp', 'Family Planning'], ['is_4ps', '4ps'],
         ], 'rows' => $rows, 'meta' => $this->meta($f)];
     }
 
