@@ -45,7 +45,7 @@ const CONFIG = {
     ],
   },
   family_planning: {
-    title: 'Family Planning', note: 'Eligible: women 15+ years old, annual record. Received by PHN lists locked surveys; collect or correct surveys on the Data Collection page.',
+    title: 'Family Planning', note: 'Eligible: women 10–49 years old, annual record. Received by PHN lists locked surveys; collect or correct surveys on the Data Collection page.',
     typeLabel: 'family_planning',
     columns: [
       { key: 'member', label: 'Family Member', render: memberCell },

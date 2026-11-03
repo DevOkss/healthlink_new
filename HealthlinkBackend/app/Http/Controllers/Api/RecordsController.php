@@ -247,7 +247,7 @@ class RecordsController extends Controller {
     }
 
     // Women of Reproductive Age (10–49) — the widened cohort (§8); family
-    // planning keeps its own 15+ gate, so a 10–14 member is WRA but not
+    // planning follows the same 10–49 window, so every WRA member is also
     // FP-eligible. Derived from officially received members, never a separate
     // database.
     private function buildWra(array $received, $user, string $slug, Request $request): array {

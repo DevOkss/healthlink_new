@@ -1094,7 +1094,7 @@ public function test_sync_dedup_natural_keys(): void {
         $mk = fn($sex, $years, $fn) => Member::create(['family_id' => $hh->id, 'first_name' => $fn, 'last_name' => 'W', 'birth_date' => now()->subYears($years)->toDateString(), 'sex' => $sex, 'relationship' => 'Member', 'civil_status' => 'Single'])->id;
         $wraId = $mk('Female', 25, 'Wra');
         $teenId = $mk('Female', 17, 'Teen');
-        $kidId = $mk('Female', 10, 'Kid'); // WRA band, but FP starts at 15
+        $kidId = $mk('Female', 10, 'Kid'); // WRA and FP eligible at 10
         $mk('Female', 55, 'Senior'); // outside WRA
         $mk('Male', 30, 'Man');     // wrong sex
 

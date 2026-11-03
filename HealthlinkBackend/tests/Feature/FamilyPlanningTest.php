@@ -10,7 +10,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 // Family Planning is the one service still collected in the field. Every
-// eligible woman (15+) in a family carries her own annual survey, which stays
+// eligible woman (10–49) in a family carries her own annual survey, which stays
 // editable until the PHN receives it — after that the record is locked exactly
 // like a received household or member.
 class FamilyPlanningTest extends TestCase {
@@ -66,6 +66,9 @@ class FamilyPlanningTest extends TestCase {
         $mother = $this->makeMember($family, 'Maria', 30, 'Female');
         $daughter = $this->makeMember($family, 'Ana', 18, 'Female');
         $child = $this->makeMember($family, 'Liza', 12, 'Female');
+        $ten = $this->makeMember($family, 'Tess', 10, 'Female');
+        $tooYoung = $this->makeMember($family, 'Baby', 9, 'Female');
+        $tooOld = $this->makeMember($family, 'Elena', 50, 'Female');
         $father = $this->makeMember($family, 'Jose', 35, 'Male');
 
         $create = fn(Member $m, array $over = []) => $this->actingAs($bhw, 'sanctum')
@@ -76,17 +79,21 @@ class FamilyPlanningTest extends TestCase {
 
         $create($mother)->assertCreated();
         $create($daughter, ['status' => 'Non-user', 'method_used' => null])->assertCreated();
-        // Only women 15 and over are eligible, and a member gets one record a year.
-        $create($child)->assertStatus(422);
+        // Family planning follows the WRA window (10–49), and a member gets
+        // one record a year.
+        $create($child)->assertCreated();
+        $create($ten)->assertCreated();
+        $create($tooYoung)->assertStatus(422);
+        $create($tooOld)->assertStatus(422);
         $create($father)->assertStatus(422);
         $create($mother)->assertStatus(422)->assertJsonPath('code', 'duplicate');
 
         $list = $this->actingAs($bhw, 'sanctum')
             ->getJson("/api/deworming?type=family_planning&family_id={$family->id}&calendar_year=2026")
             ->assertOk()->json('data');
-        $this->assertCount(2, $list);
+        $this->assertCount(4, $list);
         $this->assertEqualsCanonicalizing(
-            [$mother->id, $daughter->id],
+            [$mother->id, $daughter->id, $child->id, $ten->id],
             collect($list)->pluck('member_id')->all(),
         );
         $this->assertFalse($list[0]['official']);

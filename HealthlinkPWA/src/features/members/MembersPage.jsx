@@ -60,7 +60,7 @@ export function MembersPage() {
         { key: 'birth_date', label: 'Birth Date' }, { key: 'sex', label: 'Sex' },
         { key: 'family', label: 'Family', render: (r) => r.family?.family_name || r.family_id },
       ]} rows={data?.data || []} />
-      <p className="mt-2 text-xs text-slate-400">Eligibility is enforced server-side: Deworming 1–19y, Vitamin A 6–59mo, FP women 15+. <Badge tone="teal">Birth date required</Badge></p>
+      <p className="mt-2 text-xs text-slate-400">Eligibility is enforced server-side: Deworming 1–19y, Vitamin A 6–59mo, FP women 10–49. <Badge tone="teal">Birth date required</Badge></p>
       <Modal open={m.open} onClose={m.close} title="New Family Member" actions={<Button onClick={() => create.mutate({ ...form, family_id: +form.family_id })} disabled={create.isPending || !form.family_id}>{create.isPending ? 'Saving…' : 'Save'}</Button>}>
         <div className="space-y-3">
           <Field label="Family">

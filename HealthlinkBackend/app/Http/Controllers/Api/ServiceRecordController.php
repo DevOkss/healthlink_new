@@ -243,7 +243,7 @@ public function store(Request $request) {
             return response()->json(['message' => 'Family member not eligible for Vitamin A (6-59 months)'], 422);
         }
         if ($type === 'family_planning' && !$member->isFamilyPlanningEligible()) {
-            return response()->json(['message' => 'Family member not eligible for family planning (women 15+)'], 422);
+            return response()->json(['message' => 'Family member not eligible for family planning (women 10-49)'], 422);
         }
         $base = ['member_id' => $member->id, 'barangay_id' => $barangayId, 'cluster_id' => $clusterId, 'created_by' => $request->user()->id];
         if ($type === 'deworming') {

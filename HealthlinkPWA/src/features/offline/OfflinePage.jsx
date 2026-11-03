@@ -53,7 +53,7 @@ const OUTBOX_ENTITY = { family_planning: 'familyPlanning' }
 function eligibility(mem) {
   if (!mem?.birthDate) return { ok: false, reason: 'Birth date is required to check eligibility.' }
   const ok = eligibleFamilyPlanning(mem.birthDate, mem.sex)
-  return { ok, reason: ok ? '' : 'Family planning covers women aged 15 and above.' }
+  return { ok, reason: ok ? '' : 'Family planning covers women aged 10 to 49.' }
 }
 
 function EligBadges({ mem, counts, onPick }) {

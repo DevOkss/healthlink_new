@@ -11,5 +11,6 @@ class Member extends Model {
     public function ageMonths($at = null): int { return Carbon::parse($this->birth_date)->diffInMonths($at ? Carbon::parse($at) : now()); }
     public function isDewormingEligible(): bool { $y = $this->ageYears(); return $y >= 1 && $y <= 19; }
     public function isVitaminAEligible(): bool { $m = $this->ageMonths(); return $m >= 6 && $m <= 59; }
-    public function isFamilyPlanningEligible(): bool { return $this->ageYears() >= 15 && strtolower($this->sex) === 'female'; }
+    // Family planning follows the WRA window (10–49).
+    public function isFamilyPlanningEligible(): bool { $y = $this->ageYears(); return $y >= 10 && $y <= 49 && strtolower($this->sex) === 'female'; }
 }

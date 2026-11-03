@@ -40,7 +40,7 @@ return new class extends Migration {
 
         Schema::create('family_planning_records', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('member_id')->constrained('members')->cascadeOnDelete(); // woman 15+
+            $table->foreignId('member_id')->constrained('members')->cascadeOnDelete(); // woman 10-49
             $table->year('calendar_year');
             $table->enum('status', ['User', 'Non-user']);
             $table->boolean('is_pregnant')->default(false);
