@@ -186,6 +186,7 @@ export function UsersPage() {
   const canManageRow = (r) => {
     if (['bhw-head', 'rhm-head', 'phn'].includes(r.role?.slug)) return slug === 'admin'
     if (r.role?.slug === 'bhw' && slug === 'bhw-head') return true
+    if (r.role?.slug === 'rhm' && slug === 'rhm-head') return true
     return false
   }
 

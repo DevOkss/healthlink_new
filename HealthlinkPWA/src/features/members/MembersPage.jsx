@@ -6,6 +6,7 @@ import { PageHeader, Badge, Button } from '../../components/ui/ui'
 import { DataTable } from '../../components/tables/DataTable'
 import { Modal, Field } from '../../components/modals/Modal'
 import { useModal } from '../../components/modals/useModal'
+import { RelationshipField } from '../../components/forms/RelationshipField'
 import { inputCls } from '../../lib/form'
 import { queueOp } from '../../services/db'
 import { shouldQueueOffline } from '../../lib/net'
@@ -87,10 +88,10 @@ export function MembersPage() {
             </Field>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Relationship"><input className={inputCls} placeholder="Head, Spouse, Son…" value={form.relationship} onChange={(e) => setForm({ ...form, relationship: e.target.value })} /></Field>
+            <RelationshipField value={form.relationship} onChange={(v) => setForm({ ...form, relationship: v })} />
             <Field label="Civil status">
               <select className={inputCls} value={form.civil_status} onChange={(e) => setForm({ ...form, civil_status: e.target.value })}>
-                <option>Single</option><option>Married</option><option>Widowed</option><option>Separated</option>
+                <option>Single</option><option>Married</option><option>Widowed</option><option>Separated</option><option>Live-in</option>
               </select>
             </Field>
           </div>

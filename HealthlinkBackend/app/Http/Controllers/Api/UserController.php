@@ -119,8 +119,8 @@ class UserController extends Controller {
     // - admin manages BHW Head, RHM Head, and PHN accounts;
     // - a BHW Head manages BHW accounts within its own barangay.
     protected function ensureManageable(User $actor, User $target): ?\Illuminate\Http\JsonResponse {
-        $actor->loadMissing(['role', 'barangays']);
-        $target->loadMissing(['role', 'barangays']);
+        $actor->loadMissing(['role', 'barangays', 'clusters']);
+        $target->loadMissing(['role', 'barangays', 'clusters']);
         $actorSlug = $actor->role?->slug;
         $targetSlug = $target->role?->slug;
         if ($actorSlug === 'admin' && in_array($targetSlug, ['bhw-head', 'rhm-head', 'phn'], true)) {
@@ -134,7 +134,15 @@ class UserController extends Controller {
             }
             return response()->json(['message' => 'BHW Head may only manage BHWs within its own barangay.'], 403);
         }
-        return response()->json(['message' => 'Only BHW Head, RHM Head, and PHN accounts can be managed here.'], 403);
+        if ($actorSlug === 'rhm-head' && $targetSlug === 'rhm') {
+            $own = ScopeService::userClusterIds($actor);
+            $their = $target->clusters->pluck('id')->toArray();
+            if (!empty($own) && !empty(array_intersect($own, $their))) {
+                return null;
+            }
+            return response()->json(['message' => 'RHM Head may only manage RHMs within its own cluster.'], 403);
+        }
+        return response()->json(['message' => 'Only subordinate accounts in your scope can be managed here.'], 403);
     }
 
     public function update(Request $request, User $user) {

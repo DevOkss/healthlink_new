@@ -106,6 +106,8 @@ class DashboardController extends Controller {
             ->with('items')->get()->flatMap(fn($s) => $s->items->where('record_type', 'member')->pluck('record_id'))->unique()->count();
         return response()->json(['data' => $base + [
             'receivedSubmissions' => (clone $received)->count(),
+            'receivedByType' => (clone $received)->selectRaw('submission_type, COUNT(*) c')
+                ->groupBy('submission_type')->pluck('c', 'submission_type'),
             'recentReceived' => (clone $received)->with(['submitter', 'items'])->orderByDesc('received_at')->limit(5)->get(),
             'officialMembers' => $officialMembers,
         ]]);

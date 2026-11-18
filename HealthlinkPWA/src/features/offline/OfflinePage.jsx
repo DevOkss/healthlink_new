@@ -10,6 +10,7 @@ import { roleSlug } from '../../lib/role'
 import { PageHeader, Button, Card, Badge, Spinner } from '../../components/ui/ui'
 import { Modal, Field } from '../../components/modals/Modal'
 import { useModal } from '../../components/modals/useModal'
+import { RelationshipField } from '../../components/forms/RelationshipField'
 import { inputCls } from '../../lib/form'
 import { formatDate, formatAge } from '../../lib/format'
 import { eligibleFamilyPlanning } from '../../lib/eligibility'
@@ -257,6 +258,69 @@ export function OfflinePage() {
     }
     return m
   }, [cachedMems, queuedCreates])
+
+  // Family Planning is mandatory for every eligible WRA woman before her
+  // household can sync. The gate below reads the same three sources the rest
+  // of Data Collection shows: queued surveys, the downloaded copy, and the
+  // server rows of an expanded family.
+  const currentYear = new Date().getFullYear()
+  const localMembers = useMemo(() => {
+    const rows = (cachedMems || []).map((m) => ({ ...m, _ref: rowKey(m) }))
+    for (const o of queuedCreates.filter((o) => o.entity === 'member')) {
+      const p = o.payload
+      rows.push({
+        serverId: null, _outboxId: o.id, _ref: `q:${o.id}`,
+        firstName: p.first_name, lastName: p.last_name,
+        birthDate: String(p.birth_date || '').slice(0, 10), sex: p.sex,
+        householdServerId: p.family_id ?? p.household_id,
+      })
+    }
+    return rows
+  }, [cachedMems, queuedCreates])
+  const fpSurveyCoverage = useMemo(() => {
+    const have = new Set()
+    const deleted = new Set()
+    for (const o of (outbox || [])) {
+      if (o.synced !== SYNC.PENDING || o.entity !== 'familyPlanning') continue
+      if (o.op === 'delete' && o.payload?.serverId != null) deleted.add(o.payload.serverId)
+      if (o.op === 'create' && +o.payload?.calendar_year === currentYear && o.payload?.member_id != null) {
+        have.add(String(o.payload.member_id))
+      }
+    }
+    for (const d of (cacheFp || [])) {
+      if (+d.calendarYear === currentYear && !deleted.has(d.serverId)) have.add(String(d.memberServerId))
+    }
+    for (const hh of Object.values(hhSvc)) {
+      for (const d of (hh.family_planning || [])) {
+        if (+d.calendar_year === currentYear && !deleted.has(d.id)) have.add(String(d.member_id))
+      }
+    }
+    return have
+  }, [outbox, cacheFp, hhSvc, currentYear])
+  const pendingMemberRefs = useMemo(() => {
+    const refs = new Set()
+    for (const o of (outbox || [])) {
+      if (o.synced !== SYNC.PENDING || o.entity !== 'member') continue
+      if (o.op === 'create') refs.add(`q:${o.id}`)
+      if (o.op === 'update' && o.payload?.serverId != null) refs.add(String(o.payload.serverId))
+    }
+    return refs
+  }, [outbox])
+  const missingFpSurveys = useMemo(() => {
+    if (!cachedMems || !cacheFp || !outbox) return []
+    return localMembers.filter((m) => (
+      pendingMemberRefs.has(String(rowKey(m)))
+      && eligibleFamilyPlanning(m.birthDate, m.sex)
+      && !fpSurveyCoverage.has(String(rowKey(m)))
+    ))
+  }, [cachedMems, cacheFp, outbox, localMembers, pendingMemberRefs, fpSurveyCoverage])
+  const blockedByMissingSurveys = (members) => {
+    if (!members.length) return false
+    const names = members.slice(0, 3).map((m) => `${m.firstName} ${m.lastName}`.trim()).join(', ')
+    const more = members.length > 3 ? ` and ${members.length - 3} more` : ''
+    toast.error(`Family Planning survey required before syncing (${currentYear}): ${names}${more}.`)
+    return true
+  }
 
   const filteredFams = useMemo(() => {
     const s = q.trim().toLowerCase()
@@ -517,6 +581,7 @@ export function OfflinePage() {
 
   const syncAll = useMutation({
     mutationFn: async () => {
+      if (blockedByMissingSurveys(missingFpSurveys)) return { blocked: true }
       setSyncOverlay({ done: 0, total: pending.length, failed: 0 })
       const result = await syncOutbox((p) => setSyncOverlay({ done: p.ok + p.failed, total: p.total, failed: p.failed }))
       // The push is finished; the follow-up re-download must not look like
@@ -524,7 +589,8 @@ export function OfflinePage() {
       setSyncOverlay(null)
       return result
     },
-    onSuccess: async ({ ok, failed, created, total, errors }) => {
+    onSuccess: async ({ blocked, ok, failed, created, total, errors }) => {
+      if (blocked) return
       qc.invalidateQueries({ queryKey: ['outbox-pending'] })
       if (total === 0) { toast.info('Nothing waiting to sync.'); return }
       await refreshAfterSync(created)
@@ -920,6 +986,9 @@ export function OfflinePage() {
     const key = rowKey(famRow)
     const ids = famPendingIds(famRow)
     if (!ids.length) return
+    const familyKeys = new Set(famMembers(key).map((m) => String(rowKey(m))))
+    const familyMissing = missingFpSurveys.filter((m) => familyKeys.has(String(rowKey(m))))
+    if (blockedByMissingSurveys(familyMissing)) return
     // Dependency order: family → household → member → survey.
     const rank = (id) => {
       const o = (outbox || []).find((x) => x.id === id)
@@ -1136,6 +1205,32 @@ export function OfflinePage() {
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+          {missingFpSurveys.length > 0 && (
+            <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
+              <p className="text-xs font-semibold text-amber-800">Family Planning survey required before sync</p>
+              <p className="mt-0.5 text-xs text-bodytext">
+                {missingFpSurveys.length} eligible {missingFpSurveys.length === 1 ? 'woman has' : 'women have'} no {currentYear} survey yet.
+                Record it for each before syncing.
+              </p>
+              <ul className="mt-2 space-y-1">
+                {missingFpSurveys.slice(0, 5).map((m) => (
+                  <li key={rowKey(m)} className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate text-slate-700">{m.firstName} {m.lastName}</span>
+                    <button
+                      type="button"
+                      onClick={() => openSurvey(m, m.householdServerId)}
+                      className="shrink-0 rounded-md border border-ld bg-white px-2 py-1 hover:border-primary hover:text-primary"
+                    >
+                      Open survey
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {missingFpSurveys.length > 5 && (
+                <p className="mt-1 text-xs text-bodytext">+{missingFpSurveys.length - 5} more eligible women…</p>
+              )}
             </div>
           )}
           <button
@@ -1397,10 +1492,10 @@ export function OfflinePage() {
             </Field>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Relationship"><input className={inputCls} placeholder="Head, Spouse, Son…" value={mform.relationship} onChange={(e) => setMform({ ...mform, relationship: e.target.value })} /></Field>
+            <RelationshipField value={mform.relationship} onChange={(v) => setMform({ ...mform, relationship: v })} />
             <Field label="Civil status">
               <select className={inputCls} value={mform.civil_status} onChange={(e) => setMform({ ...mform, civil_status: e.target.value })}>
-                <option>Single</option><option>Married</option><option>Widowed</option><option>Separated</option>
+                <option>Single</option><option>Married</option><option>Widowed</option><option>Separated</option><option>Live-in</option>
               </select>
             </Field>
           </div>

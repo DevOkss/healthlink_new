@@ -340,6 +340,33 @@ class HealthlinkTest extends TestCase {
         ])->assertForbidden();
     }
 
+    public function test_rhm_head_manages_own_rhm_members(): void {
+        $c1 = Cluster::first();
+        $c2 = Cluster::where('id', '!=', $c1->id)->first();
+        $head = $this->makeUser('rhm-head');
+        $head->clusters()->attach($c1->id);
+        $tok = $this->postJson('/api/login', ['username' => $head->username, 'password' => 'password'])->assertOk()->json('token');
+        $h = ['Authorization' => "Bearer {$tok}"];
+
+        $own = $this->makeUser('rhm');
+        $own->clusters()->attach($c1->id);
+
+        // Update info and password both work for an RHM in the own cluster.
+        $this->withHeaders($h)->putJson("/api/users/{$own->id}", ['name' => 'Own RHM Renamed'])->assertOk();
+        $this->withHeaders($h)->putJson("/api/users/{$own->id}/password", [
+            'password' => 'changed123', 'password_confirmation' => 'changed123',
+        ])->assertOk();
+        $this->postJson('/api/login', ['username' => $own->username, 'password' => 'changed123'])->assertOk();
+
+        // Another cluster's RHM is off-limits.
+        $other = $this->makeUser('rhm');
+        $other->clusters()->attach($c2->id);
+        $this->withHeaders($h)->putJson("/api/users/{$other->id}", ['name' => 'Nope'])->assertForbidden();
+        $this->withHeaders($h)->putJson("/api/users/{$other->id}/password", [
+            'password' => 'changed123', 'password_confirmation' => 'changed123',
+        ])->assertForbidden();
+    }
+
     public function test_user_roster_and_detail_are_scoped_to_subordinates(): void {
         $b1 = Barangay::first();
         $b2 = Barangay::where('id', '!=', $b1->id)->first();

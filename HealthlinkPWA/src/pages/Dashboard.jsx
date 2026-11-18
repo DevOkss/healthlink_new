@@ -7,6 +7,7 @@ import {
 import api from '../services/api'
 import { PageHeader, StatCard, Badge, Card, Spinner, Updating, Button } from '../components/ui/ui'
 import { DataTable } from '../components/tables/DataTable'
+import { BarChartCard, PieChartCard, CoverageChart } from '../components/charts/DashboardCharts'
 import { useAuth } from '../services/auth'
 import { roleSlug } from '../lib/role'
 import { pendingCount, lastSync } from '../services/db'
@@ -40,6 +41,14 @@ function useOffline() {
 
 function AdminDashboard({ data, analytics }) {
   const t = data?.totals || {}
+  const roles = [
+    { id: 'bhw', role: 'BHW', users: t.bhw ?? 0 },
+    { id: 'bhw-head', role: 'BHW Head', users: t.bhwHead ?? 0 },
+    { id: 'rhm', role: 'RHM', users: t.rhm ?? 0 },
+    { id: 'rhm-head', role: 'RHM Head', users: t.rhmHead ?? 0 },
+    { id: 'phn', role: 'PHN', users: t.phn ?? 0 },
+  ]
+  const total = t.users || 0
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
@@ -54,6 +63,21 @@ function AdminDashboard({ data, analytics }) {
         <StatCard label="Pending submissions" value={data?.pendingSubmissions ?? '—'} icon={Hourglass} tint="bg-lightwarning text-amber-700" />
         <CoverageCards a={analytics} />
       </div>
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <PieChartCard title="Users by role" subtitle="All active and inactive accounts" data={roles} nameKey="role" valueKey="users" />
+        <CoverageChart analytics={analytics} title="Official coverage" />
+      </div>
+      <h3 className="card-title mb-3 mt-6">Role distribution</h3>
+      <DataTable
+        emptyTitle="No accounts yet"
+        initialSort="role"
+        columns={[
+          { key: 'role', label: 'Role' },
+          { key: 'users', label: 'Accounts' },
+          { key: 'pct', label: 'Share', render: (r) => `${total ? Math.round((r.users / total) * 100) : 0}%` },
+        ]}
+        rows={roles.map((r) => ({ ...r, pct: r.users }))}
+      />
     </>
   )
 }
@@ -61,6 +85,12 @@ function AdminDashboard({ data, analytics }) {
 function BhwDashboard({ data, offline, analytics }) {
   const r = data?.records || {}
   const assignment = (data?.assignment?.barangays || []).map((b) => `${b.name}${b.pivot?.purok ? ` · ${b.pivot.purok}` : ''}`).join('; ')
+  const status = [
+    { name: 'Draft', value: r.draft ?? 0 },
+    { name: 'Pending', value: r.submitted ?? 0 },
+    { name: 'Returned', value: r.returned ?? 0 },
+    { name: 'Approved', value: r.approved ?? 0 },
+  ]
   return (
     <>
       <Card>
@@ -77,12 +107,24 @@ function BhwDashboard({ data, offline, analytics }) {
         <StatCard label="Last synchronization" value={offline.last ? new Date(offline.last).toLocaleDateString() : 'Never'} hint={offline.last ? new Date(offline.last).toLocaleTimeString() : ''} icon={BadgeCheck} tint="bg-lightprimary text-primary" />
         <CoverageCards a={analytics} skip={['households']} />
       </div>
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <BarChartCard title="My submission status" data={status} angle={15} />
+        <CoverageChart analytics={analytics} title="My coverage" />
+      </div>
+      <h3 className="card-title mb-3 mt-6">Coverage summary</h3>
+      <CoverageTable a={analytics} />
     </>
   )
 }
 
 function BhwHeadDashboard({ data, analytics }) {
   const s = data?.submissions || {}
+  const status = [
+    { name: 'Pending', value: s.pending ?? 0 },
+    { name: 'Returned', value: s.returned ?? 0 },
+    { name: 'Approved', value: s.approved ?? 0 },
+    { name: 'Forwarded', value: s.forwarded ?? 0 },
+  ]
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
@@ -91,6 +133,10 @@ function BhwHeadDashboard({ data, analytics }) {
         <StatCard label="Returned" value={s.returned ?? 0} icon={RotateCcw} tint="bg-lighterror text-error" />
         <StatCard label="Approved" value={s.approved ?? 0} icon={BadgeCheck} tint="bg-lightsuccess text-emerald-700" />
         <CoverageCards a={analytics} />
+      </div>
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <BarChartCard title="Households per barangay" subtitle="Selected calendar year" data={data?.barangayStats || []} xKey="name" bars={[{ key: 'households_count', label: 'Households', color: '#0f766e' }]} angle={20} />
+        <BarChartCard title="Submission status" data={status} angle={15} />
       </div>
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <div>
@@ -122,6 +168,12 @@ function BhwHeadDashboard({ data, analytics }) {
 }
 
 function RhmDashboard({ data, isHead, analytics }) {
+  const status = [
+    { name: 'For review', value: data?.pendingHeadSubmissions ?? 0 },
+    { name: 'Returned', value: data?.returned ?? 0 },
+    { name: 'Approved', value: data?.approved ?? 0 },
+    { name: 'Forwarded', value: data?.forwardedToPhn ?? 0 },
+  ]
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
@@ -130,6 +182,10 @@ function RhmDashboard({ data, isHead, analytics }) {
         <StatCard label="Approved" value={data?.approved ?? 0} icon={BadgeCheck} tint="bg-lightsuccess text-emerald-700" />
         <StatCard label="Forwarded to PHN" value={data?.forwardedToPhn ?? 0} icon={Send} tint="bg-lightsecondary text-sky-700" />
         <CoverageCards a={analytics} />
+      </div>
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <BarChartCard title="Barangays per cluster" data={data?.clusterStats || []} xKey="name" bars={[{ key: 'barangays_count', label: 'Barangays', color: '#0284c7' }]} angle={20} />
+        <BarChartCard title="Submission status" data={status} angle={15} />
       </div>
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <div>
@@ -163,12 +219,24 @@ function RhmDashboard({ data, isHead, analytics }) {
 }
 
 function PhnDashboard({ data, analytics }) {
+  const typeLabels = {
+    household: 'Household', family: 'Family', member: 'Family Member',
+    deworming: 'Deworming', vitamin_a: 'Vitamin A', family_planning: 'Family Planning',
+  }
+  const byType = Object.entries(data?.receivedByType || {})
+    .map(([key, value]) => ({ name: typeLabels[key] || key, value }))
   return (
     <>
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
         <StatCard label="Received submissions" value={data?.receivedSubmissions ?? 0} icon={ClipboardList} tint="bg-lightsuccess text-emerald-700" />
         <CoverageCards a={analytics} />
       </div>
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <BarChartCard title="Received by record type" subtitle="Selected calendar year" data={byType} angle={20} />
+        <CoverageChart analytics={analytics} title="Official coverage" />
+      </div>
+      <h3 className="card-title mb-3 mt-6">Coverage summary</h3>
+      <CoverageTable a={analytics} />
       <h3 className="card-title mb-3 mt-6">Recently received</h3>
       <DataTable
         emptyTitle="No received submissions yet"
@@ -200,6 +268,28 @@ function CoverageCards({ a, skip = [] }) {
     .map(([key, label, value, Icon, tint]) => (
       <StatCard key={key} label={label} value={value ?? '—'} icon={Icon} tint={tint} />
     ))
+}
+
+function CoverageTable({ a, skip = [] }) {
+  const rows = [
+    { id: 'households', indicator: 'Households', count: a?.households ?? 0 },
+    { id: 'members', indicator: 'People in Barangay', count: a?.members ?? 0 },
+    { id: 'deworming', indicator: 'Deworming eligible', count: a?.deworming_eligible ?? 0 },
+    { id: 'vitamin_a', indicator: 'Vitamin A eligible', count: a?.vitamin_a_eligible ?? 0 },
+    { id: 'wra', indicator: 'Women of reproductive age', count: a?.wra ?? 0 },
+    { id: 'family_planning', indicator: 'Family planning users', count: a?.family_planning ?? 0 },
+  ].filter((r) => !skip.includes(r.id))
+  return (
+    <DataTable
+      emptyTitle="No coverage data yet"
+      initialSort="indicator"
+      columns={[
+        { key: 'indicator', label: 'Indicator' },
+        { key: 'count', label: 'Count' },
+      ]}
+      rows={rows}
+    />
+  )
 }
 
 export function DashboardPage() {
