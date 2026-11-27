@@ -116,14 +116,15 @@ class UserController extends Controller {
     }
 
     // Row-level management (update info, password, activate/deactivate):
-    // - admin manages BHW Head, RHM Head, and PHN accounts;
-    // - a BHW Head manages BHW accounts within its own barangay.
+    // - admin manages every account;
+    // - a BHW Head manages BHW accounts within its own barangay;
+    // - an RHM Head manages RHM accounts within its own cluster.
     protected function ensureManageable(User $actor, User $target): ?\Illuminate\Http\JsonResponse {
         $actor->loadMissing(['role', 'barangays', 'clusters']);
         $target->loadMissing(['role', 'barangays', 'clusters']);
         $actorSlug = $actor->role?->slug;
         $targetSlug = $target->role?->slug;
-        if ($actorSlug === 'admin' && in_array($targetSlug, ['bhw-head', 'rhm-head', 'phn'], true)) {
+        if ($actorSlug === 'admin') {
             return null;
         }
         if ($actorSlug === 'bhw-head' && $targetSlug === 'bhw') {

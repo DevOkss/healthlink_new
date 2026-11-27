@@ -281,7 +281,7 @@ class HealthlinkTest extends TestCase {
         $this->assertDatabaseMissing('notifications', ['id' => $nid]);
     }
 
-    public function test_admin_row_actions_limited_to_heads_and_phn(): void {
+    public function test_admin_row_actions_available_for_all_roles(): void {
         $admin = $this->makeUser('admin');
         $tok = $this->postJson('/api/login', ['username' => $admin->username, 'password' => 'password'])->assertOk()->json('token');
         $h = ['Authorization' => "Bearer {$tok}"];
@@ -299,12 +299,14 @@ class HealthlinkTest extends TestCase {
         // Update info works for a head
         $this->withHeaders($h)->putJson("/api/users/{$headId}", ['name' => 'Act Head Renamed'])->assertOk();
 
-        // BHW accounts cannot be managed here, even by admin
-        $bhw = $this->makeUser('bhw');
-        $this->withHeaders($h)->putJson("/api/users/{$bhw->id}", ['name' => 'Nope'])->assertForbidden();
-        $this->withHeaders($h)->putJson("/api/users/{$bhw->id}/password", [
-            'password' => 'newpass123', 'password_confirmation' => 'newpass123',
-        ])->assertForbidden();
+        // Admin manages every account, including BHW, RHM, and other admins
+        foreach (['bhw', 'rhm', 'phn', 'admin'] as $role) {
+            $target = $this->makeUser($role);
+            $this->withHeaders($h)->putJson("/api/users/{$target->id}", ['name' => ucfirst($role) . ' Renamed'])->assertOk();
+            $this->withHeaders($h)->putJson("/api/users/{$target->id}/password", [
+                'password' => 'newpass123', 'password_confirmation' => 'newpass123',
+            ])->assertOk();
+        }
 
         // Admin cannot deactivate self
         $this->withHeaders($h)->putJson("/api/users/{$admin->id}", ['is_active' => false])->assertForbidden();
