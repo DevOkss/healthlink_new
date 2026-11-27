@@ -23,7 +23,7 @@ const CREATE_ROLES = {
 }
 
 const TITLES = {
-  admin: ['Users', 'Create and manage BHW Heads, RHM Heads, and PHNs.'],
+  admin: ['Users', 'Create BHW Heads, RHM Heads, and PHNs; manage every account.'],
   'bhw-head': ['BHW Members', 'Create and manage BHW accounts within your barangay.'],
   'rhm-head': ['RHM Members', 'Create RHM accounts within your cluster.'],
 }
@@ -182,9 +182,10 @@ export function UsersPage() {
     m.openModal()
   }
 
-  // ⋮ menu: admin manages heads/PHN; a BHW Head manages BHWs like an admin does.
+  // ⋮ menu: an admin manages every account; a BHW Head manages BHWs in its
+  // barangay, an RHM Head manages RHMs in its cluster.
   const canManageRow = (r) => {
-    if (['bhw-head', 'rhm-head', 'phn'].includes(r.role?.slug)) return slug === 'admin'
+    if (slug === 'admin') return true
     if (r.role?.slug === 'bhw' && slug === 'bhw-head') return true
     if (r.role?.slug === 'rhm' && slug === 'rhm-head') return true
     return false
@@ -252,16 +253,18 @@ export function UsersPage() {
                     >
                       <KeyRound size={15} /> Change password
                     </button>
-                    <button
-                      onClick={() => {
-                        setMenu(null)
-                        if (r.is_active) setConfirmTarget(r)
-                        else toggleActive.mutate(r)
-                      }}
-                      className={`flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm hover:bg-slate-50 ${r.is_active ? 'text-error' : 'text-emerald-700'}`}
-                    >
-                      <Power size={15} /> {r.is_active ? 'Deactivate' : 'Activate'}
-                    </button>
+                    {r.id !== me?.id && (
+                      <button
+                        onClick={() => {
+                          setMenu(null)
+                          if (r.is_active) setConfirmTarget(r)
+                          else toggleActive.mutate(r)
+                        }}
+                        className={`flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm hover:bg-slate-50 ${r.is_active ? 'text-error' : 'text-emerald-700'}`}
+                      >
+                        <Power size={15} /> {r.is_active ? 'Deactivate' : 'Activate'}
+                      </button>
+                    )}
                   </RowMenu>
                 </>
               ) : null
